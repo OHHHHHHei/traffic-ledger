@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.0
+
+- Align 7-day and 30-day presets to local calendar dates across the dashboard and daily ledger.
+- Match local proxy sockets by listener port, identify relay processes, and separate confirmed Mihomo Inner traffic from the proxy budget. Preserve existing routing history.
+- Add destination service groups, anomaly drilldowns and monthly allowance estimates with per-node rates and configurable reset dates.
+- Build hourly and connection summaries from retained samples on upgrade. Maintain summaries in the same transactions as minute detail and handle partial hours and connections spanning the chosen period.
+- Reduce idle collector work, batch per-process updates and skip unnecessary filesystem lookups in macOS socket scans.
+
 ## 0.2.0
 
 - Warm neutral dashboard with system/light/dark themes and local fonts.

@@ -19,7 +19,8 @@ fail() {
 }
 
 wait_until_ready() {
-    for attempt in {1..20}; do
+    # A first upgrade can take longer while SQLite summarizes retained history.
+    for attempt in {1..120}; do
         ready && return 0
         sleep 0.5
     done

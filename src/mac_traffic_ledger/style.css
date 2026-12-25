@@ -48,3 +48,66 @@ footer{display:flex;justify-content:space-between;gap:16px;border-top:1px solid 
 @media(max-width:1000px){.columns{grid-template-columns:1fr;gap:24px}}
 @media(max-width:760px){.masthead{padding:12px 20px}main{padding:0 20px}.header-actions{gap:5px}.metric{padding:14px 16px}.metric strong{font-size:24px}.tabs{gap:24px}.toolbar{gap:6px}footer{flex-direction:column;gap:6px}#theme{font-size:12px}}
 @media(max-width:480px){.masthead{padding:12px}.brand{font-size:16px}main{padding:0 12px}.metric{padding:12px 8px}.metric strong{font-size:19px}.metric .caption{font-size:10px}input[type=search]{flex-basis:100%}.process-link,.path{max-width:150px}.section-heading{align-items:start}.trend-panel .caption{font-size:10px}.diagnostics summary .caption{display:block;margin:4px 0 0}}
+
+.toolbar{margin-bottom:8px}
+.period{margin:0 0 16px;font-variant-numeric:tabular-nums}
+.selection{overflow-wrap:anywhere}
+.selection button,.pagination button{flex-shrink:0}
+.pagination{gap:10px}
+#pageLabel{text-align:center}
+.role,.event-time{font-size:11px;color:var(--muted)}
+.target-switch{display:flex;gap:16px}
+.target-switch button,.target-link{background:transparent;padding:0;border:0;border-radius:0;text-align:left}
+.target-switch button{font-size:14px;color:var(--muted)}
+.target-switch button[aria-pressed=true]{font-weight:600;color:var(--ink)}
+.target-link{color:var(--accent);overflow-wrap:anywhere}
+#hosts .target-link{color:var(--ink)}
+.target-link:hover,.target-switch button[aria-pressed=false]:hover{text-decoration:underline;text-underline-offset:3px}
+#events th:nth-last-child(-n+3),#nodes tr>:not(:first-child),#daily tr>:nth-last-child(-n+3),
+#connections tr>:nth-child(4),#connections tr>:nth-child(5){
+  text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums
+}
+.event-time{display:block;white-space:nowrap;margin-top:3px}
+.event-reason{width:45%;min-width:180px;overflow-wrap:anywhere}
+.event-reason p{margin:3px 0 0}
+#budgetView{margin-top:18px;font-variant-numeric:tabular-nums}
+.budget-actions,.dialog-actions{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.usage{margin:18px 0 28px}
+.usage-labels{display:flex;align-items:center;justify-content:space-between;gap:4px 16px;flex-wrap:wrap;font-size:12px}
+.usage progress{display:block;width:100%;height:5px;margin:8px 0 12px;appearance:none;border:none;background:var(--line);color:var(--accent)}
+.usage progress::-webkit-progress-bar{background:var(--line)}
+.usage progress::-webkit-progress-value{background:var(--accent)}
+.usage progress::-moz-progress-bar{background:var(--accent)}
+.over{color:var(--red)}
+#nodes td:first-child{overflow-wrap:anywhere;min-width:120px}
+#budgetDialog{
+  width:min(460px,calc(100% - 28px));padding:0;background:var(--surface);color:var(--ink);
+  border:1px solid var(--line);border-radius:6px
+}
+#budgetDialog::backdrop{background:rgb(22 20 17 / 30%)}
+#budgetForm{padding:20px;max-height:85vh;display:flex;flex-direction:column}
+.budget-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:18px 0 4px}
+.budget-fields input{display:block;width:100%;margin-top:4px}
+#budgetForm h3{font-size:13px;margin:18px 0 6px;font-weight:600}
+#rateFields{overflow:auto;min-height:48px}
+#rateFields label{display:grid;grid-template-columns:1fr 85px;gap:14px;align-items:center;padding:6px 0;border-top:1px solid var(--line)}
+#rateFields span{overflow-wrap:anywhere}
+#rateFields input{min-width:0;text-align:right;margin:3px}
+.dialog-actions{justify-content:flex-end;padding-top:14px;border-top:1px solid var(--line)}
+.dialog-actions button[type=submit]{background:var(--ink);color:var(--surface);border-color:var(--ink)}
+@media(max-width:620px){
+  .tabs{justify-content:space-between;gap:6px}
+  .tabs button{font-size:12px;white-space:nowrap}
+  .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .metric:first-child{grid-column:1/-1;border-bottom:1px solid var(--line)}
+  .metric:nth-child(2){border-left:none}
+  .metric strong{font-size:clamp(15px,3.9vw,21px);overflow-wrap:anywhere}
+  .metric:first-child strong{font-size:23px}
+  .metric.primary{display:grid;grid-template-columns:auto 1fr;align-items:baseline;gap:0 8px}
+  .metric.primary strong{grid-column:1/-1;grid-row:2}
+  .metric.primary .caption{grid-row:1;grid-column:2}
+  .event-time{white-space:normal;min-width:90px}
+  .event-reason{min-width:142px}
+  #budgetView>.section-heading:first-child{flex-wrap:wrap;gap:6px}
+  .budget-actions{margin-left:auto}
+}

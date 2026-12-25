@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
+
 from mac_traffic_ledger import ledger
 
 
@@ -36,7 +37,8 @@ def snapshot(tick):
     }
 
 
-def measure(module, buffered):
+def measure(module, version):
+    buffered = hasattr(module.Collector, "flush")
     with tempfile.TemporaryDirectory() as folder:
         module.DATA = pathlib.Path(folder)
         module.init()
@@ -55,7 +57,7 @@ def measure(module, buffered):
         collector = (
             module.Collector(flush_interval=10) if buffered else module.Collector()
         )
-        now = time.time()
+        now = 1800000000
         collector.ingest(snapshot(0), {}, now)
         commits.clear()
         if buffered:
@@ -74,7 +76,7 @@ def measure(module, buffered):
         print(
             json.dumps(
                 {
-                    "version": "buffered" if buffered else "previous",
+                    "version": version,
                     "snapshots": 60,
                     "connections": 200,
                     "commits": len(commits),
@@ -95,5 +97,5 @@ if len(sys.argv) > 1:
     spec = importlib.util.spec_from_file_location("previous", sys.argv[1])
     previous = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(previous)
-    measure(previous, False)
-measure(ledger, True)
+    measure(previous, "previous")
+measure(ledger, "current")

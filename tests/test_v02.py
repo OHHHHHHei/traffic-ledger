@@ -104,7 +104,14 @@ class ReleaseTests(unittest.TestCase):
 
     def test_owner_lookup_timeout_does_not_drop_short_connection(self):
         seen = snapshot(up=105, down=20)
-        seen["connections"][0]["metadata"] = {"host": "example.test"}
+        seen["connections"][0]["metadata"] = {
+            "host": "example.test",
+            "network": "tcp",
+            "sourceIP": "198.18.0.1",
+            "sourcePort": "1234",
+            "destinationIP": "192.0.2.1",
+            "destinationPort": "443",
+        }
         closed = {**seen, "connections": []}
         stop = Mock()
         stop.is_set.side_effect = [False, False, False, True]
@@ -113,9 +120,10 @@ class ReleaseTests(unittest.TestCase):
             patch.object(l, "snapshot", side_effect=[snapshot(0), seen, closed]),
             patch.object(
                 l, "socket_owners", side_effect=subprocess.TimeoutExpired("lsof", 5)
-            ),
+            ) as scan,
         ):
             self.c.run()
+        scan.assert_called_once()
         self.assertEqual(self.totals(), (105, 20))
         with l.connect() as db:
             self.assertEqual(
@@ -221,6 +229,7 @@ class ReleaseTests(unittest.TestCase):
             for path, kind in [
                 ("/", "text/html"),
                 ("/app.js", "text/javascript"),
+                ("/insights.js", "text/javascript"),
                 ("/style.css", "text/css"),
             ]:
                 with urllib.request.urlopen(base + path) as response:

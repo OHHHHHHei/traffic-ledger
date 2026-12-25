@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>流量账本 · Traffic Ledger</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/insights.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -14,19 +15,26 @@
     <div class="header-actions"><span id="status" class="status">连接中</span><button id="theme" class="quiet" aria-label="切换主题">主题：系统</button></div>
   </header>
   <main>
-    <nav class="tabs" aria-label="账本页面"><button data-view="overview" aria-current="page">使用概览</button><button data-view="connections">连接明细</button><button data-view="daily">每日账单</button></nav>
-    <section class="toolbar" aria-label="筛选条件">
+    <nav class="tabs" aria-label="账本页面">
+      <button data-view="overview" aria-current="page">使用概览</button>
+      <button data-view="connections">连接明细</button>
+      <button data-view="daily">每日账单</button>
+      <button data-view="analysis">异常分析</button>
+      <button data-view="budget">套餐预算</button>
+    </nav>
+    <section id="toolbar" class="toolbar" aria-label="筛选条件">
       <select id="range" aria-label="时间范围"><option value="today">今天</option><option value="hour">最近一小时</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="month">本月</option><option value="custom">自定义日期</option></select>
       <input type="date" id="from" class="hidden" aria-label="起始日期"><input type="date" id="to" class="hidden" aria-label="结束日期">
-      <select id="route" aria-label="流量范围"><option value="PROXY">仅代理</option><option value="DIRECT">仅直连</option><option value="ALL">代理与直连</option></select>
+      <select id="route" aria-label="流量范围"><option value="PROXY">仅代理</option><option value="DIRECT">仅直连</option><option value="INTERNAL">内部转发</option><option value="ALL">全部路由</option></select>
       <input id="search" type="search" aria-label="搜索" placeholder="搜索进程、域名或 IP…">
       <button id="refresh" class="quiet">刷新</button>
       <button id="export" class="hidden">导出本页 CSV</button>
     </section>
+    <p id="period" class="period caption"></p>
     <p id="loading" role="status" class="caption hidden">正在读取所选时段，完成后更新下方数据…</p>
     <p id="error" role="alert" class="error hidden"></p>
-    <div id="filter" class="selection hidden"><span id="selectedName"></span><button id="clear" class="quiet">清除进程筛选</button></div>
-    <section id="overview">
+    <div id="filter" class="selection hidden"><span id="selectedName"></span><button id="clear" class="quiet">清除筛选</button></div>
+    <section id="overview" data-section="overview">
       <div class="metrics"><div class="metric primary"><span class="label">总流量</span><strong id="total">—</strong><span class="caption">上下行合计，未乘节点倍率</span></div><div class="metric"><span class="label">上传</span><strong id="up">—</strong></div><div class="metric"><span class="label">下载</span><strong id="down">—</strong></div></div>
       <section id="trendPanel" class="trend-panel">
         <div class="section-heading"><h2>流量趋势</h2><span id="trendUnit" class="caption"></span></div>
@@ -40,11 +48,101 @@
           <div id="trendBreakdown" class="caption"></div>
         </div>
       </section>
-      <div class="columns"><section class="panel"><div class="section-heading"><div><h2>进程统计</h2><p class="caption">按流量排序 · 点击进程筛选</p></div><span id="processCount" class="count"></span></div><div id="processes"></div></section><section class="panel"><div class="section-heading"><div><h2>目标地址</h2><p class="caption">域名与出口节点 · 前 100 项</p></div></div><div id="hosts" class="table-scroll"></div></section></div>
-      <details class="diagnostics"><summary>采集质量与统计说明 <span id="quality" class="caption"></span></summary><p id="health"></p><p>识别占比只针对已捕获流量，不代表零漏采。短连接可能漏记，差额不归入任何进程或代理账单。仅记录经过 Clash 的网络活动。</p></details>
+      <div class="columns">
+        <section class="panel">
+          <div class="section-heading">
+            <div><h2>进程统计</h2><p class="caption">按流量排序 · 点击进程筛选</p></div>
+            <span id="processCount" class="count"></span>
+          </div>
+          <div id="processes"></div>
+        </section>
+        <section class="panel">
+          <div class="section-heading">
+            <div>
+              <div class="target-switch" role="group" aria-label="流量去向">
+                <button id="byHost" aria-pressed="true">目标地址</button>
+                <button id="byService" aria-pressed="false">服务</button>
+              </div>
+              <p class="caption" id="targetHint">域名与出口节点 · 前 100 项</p>
+            </div>
+          </div>
+          <div id="hosts" class="table-scroll"></div>
+        </section>
+      </div>
+      <details class="diagnostics">
+        <summary>采集质量与统计说明 <span id="quality" class="caption"></span></summary>
+        <p id="attribution"></p>
+        <p id="health"></p>
+        <p>中转进程可能代表其他应用发起请求。标记为 Inner 的连接单列为内部转发，旧记录缺少入站类型，沿用原有归属。</p>
+        <p>识别比例只针对已捕获流量。短连接可能漏记，采样差额无法分配到具体进程或路由。</p>
+      </details>
     </section>
-    <section id="connectionView" class="panel hidden"><div class="section-heading"><div><h2>连接明细</h2><p class="caption">保留完整进程、节点与规则；点击“详情”展开。</p></div><span id="connectionCount" class="count"></span></div><div id="connections" class="table-scroll"></div><div class="pagination"><button id="prev">← 上一页</button><span id="pageLabel"></span><button id="next">下一页 →</button></div></section>
-    <section id="dailyView" class="panel hidden"><div class="section-heading"><div><h2>每日进程账单</h2><p class="caption">按整天筛选 · 每日汇总长期保存</p></div><span id="dailyTotal" class="count"></span></div><div id="daily" class="table-scroll"></div></section>
+    <section id="connectionView" data-section="connections" class="panel hidden">
+      <div class="section-heading"><h2>连接明细</h2><span id="connectionCount" class="count"></span></div>
+      <div id="connections" class="table-scroll"></div>
+      <div class="pagination"><button id="prev">← 上一页</button><span id="pageLabel"></span><button id="next">下一页 →</button></div>
+    </section>
+    <section id="dailyView" data-section="daily" class="panel hidden">
+      <div class="section-heading"><h2>每日进程账单</h2><span id="dailyTotal" class="count"></span></div>
+      <div id="daily" class="table-scroll"></div>
+    </section>
+    <section id="analysisView" data-section="analysis" class="panel hidden">
+      <div class="section-heading">
+        <div>
+          <h2>异常分析</h2>
+          <p class="caption">基于最近 30 天的记录，按进程和目标识别用量变化。点击事件查看对应连接。</p>
+        </div>
+        <span id="eventCount" class="count"></span>
+      </div>
+      <div id="events" class="table-scroll"></div>
+      <details class="diagnostics">
+        <summary>分析规则</summary>
+        <p>每类最多显示用量最大的 5 条事件。用量突增指当日用量达到前 7 天日均的 2 倍，且至少多用 200 MB。</p>
+        <p>单小时上传达到 200 MB 或下载达到 500 MB 会单列。连续至少 6 小时每小时使用 10 MB 以上，计为持续传输。</p>
+        <p>新域名指保留期内首次出现、当天用量达到 100 MB 的域名，需有至少 7 天的历史可供对照。</p>
+      </details>
+    </section>
+    <section id="budgetView" data-section="budget" class="panel hidden">
+      <div class="section-heading">
+        <div><h2>代理套餐</h2><p id="cycle" class="caption"></p></div>
+        <div class="budget-actions">
+          <button id="refreshBudget" class="quiet">刷新</button>
+          <button id="editBudget">套餐设置</button>
+        </div>
+      </div>
+      <p id="storageNote" class="caption hidden">浏览器未允许保存，本次设置只在当前页面有效。</p>
+      <div class="metrics">
+        <div class="metric"><span class="label">实际传输</span><strong id="actual">—</strong></div>
+        <div class="metric"><span class="label">预估计费</span><strong id="estimated">—</strong></div>
+        <div class="metric"><span class="label" id="balanceLabel">剩余额度</span><strong id="balance">—</strong></div>
+      </div>
+      <div class="usage">
+        <div class="usage-labels"><span id="usedPercent"></span><span id="quotaText"></span></div>
+        <progress id="usageBar" aria-label="套餐额度使用比例" max="100" value="0"></progress>
+        <div class="usage-labels"><span id="allowance"></span><span id="forecast"></span></div>
+        <p id="coverage" class="caption"></p>
+      </div>
+      <div class="section-heading">
+        <div><h2>节点用量</h2><p class="caption">按设置的倍率估算本期代理流量，实际扣费以服务商为准。</p></div>
+      </div>
+      <div id="nodes" class="table-scroll"></div>
+      <dialog id="budgetDialog" aria-labelledby="budgetTitle">
+        <form id="budgetForm" method="dialog">
+          <h2 id="budgetTitle">套餐设置</h2>
+          <div class="budget-fields">
+            <label>每月额度（MB）<input id="quotaInput" type="number" min="0.01" step="any" required></label>
+            <label>每月重置日<input id="dayInput" type="number" min="1" max="31" step="1" required></label>
+          </div>
+          <p class="caption">当月没有该日期时，按月末重置。设置保存在当前浏览器中。</p>
+          <h3>节点倍率</h3>
+          <div id="rateFields"></div>
+          <div class="dialog-actions">
+            <button type="button" class="quiet" id="cancelBudget">取消</button>
+            <button type="submit">保存设置</button>
+          </div>
+        </form>
+      </dialog>
+    </section>
     <footer><span id="scope">正在读取记录…</span><span id="saved">每秒采样 · 最多 10 秒保存一次</span></footer>
   </main>
 </body>
