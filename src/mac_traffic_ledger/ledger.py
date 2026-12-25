@@ -11,11 +11,12 @@ import sqlite3
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import database, queries
+from . import __version__, database, plans, queries
 from .attribution import identify, socket_owners
 from .collector import Collector as BaseCollector
 from .collector import delta
@@ -126,6 +127,38 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def send_json(self, result, code=200):
+        data = json.dumps(result, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_POST(self):
+        if urlparse(self.path).path != "/api/budget":
+            self.send_error(404)
+            return
+        if self.headers.get_content_type() != "application/json":
+            self.send_json({"error": "请使用 JSON 提交套餐设置"}, 415)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if size <= 0:
+                raise ValueError("Missing settings")
+            payload = json.loads(self.rfile.read(size))
+            with database.connect(DATA, readonly=True) as db:
+                db.execute("BEGIN")
+                result = plans.save(db, DATA, time.time(), payload)
+        except (ValueError, TypeError, OverflowError):
+            self.send_json({"error": "请检查月额度、重置日期、倍率和服务商用量"}, 400)
+            return
+        except (OSError, sqlite3.Error):
+            self.send_json({"error": "无法读取账本或保存本机套餐设置"}, 500)
+            return
+        self.send_json(result)
+
     def do_GET(self):
         p = urlparse(self.path)
         try:
@@ -139,9 +172,14 @@ class Handler(BaseHTTPRequestHandler):
                     if p.path.endswith(".css")
                     else "text/javascript; charset=utf-8"
                 )
+            elif p.path == "/api/status":
+                with LOCK:
+                    status = dict(STATUS, version=__version__)
+                self.send_json(status)
+                return
             elif p.path == "/api/data":
-                data = json.dumps(query(parse_qs(p.query)), ensure_ascii=False).encode()
-                ctype = "application/json; charset=utf-8"
+                self.send_json(query(parse_qs(p.query)))
+                return
             elif p.path == "/api/export":
                 q = parse_qs(p.query)
                 if q.get("view", [""])[0] != "daily":

@@ -84,6 +84,7 @@ class Collector:
         self.last_cleanup = 0
         self.checkpoint = (self.known, self.total, self.last, self.last_cleanup)
         self.owner_scan = 0
+        self.last_unresolved_change = 0
         self.rollups = aggregation.Rollups()
 
     def flush(self, now=None):
@@ -192,6 +193,10 @@ class Collector:
                     # traffic. Keep those bytes and their routing history intact.
                     ident = "internal:" + ident
                 observation, du, dd = self._observe(db, ident, connection, owners, now)
+                if observation.owner[3] == "unknown" and (
+                    du or dd or ident not in self.known
+                ):
+                    self.last_unresolved_change = now
                 current[ident] = observation
                 if self.total is None or not (du or dd):
                     continue
@@ -274,8 +279,17 @@ class Collector:
             if m.get("type") == "Inner" or m.get("process") or m.get("processPath"):
                 continue
             known = self.known.get(connection["id"])
-            if known and (known.owner[3] != "unknown" or not retry):
-                continue
+            if known:
+                if known.owner[3] != "unknown" or not retry:
+                    continue
+                # Retry once after a new unresolved connection or transfer.
+                # A silent socket alone need not wake lsof every ten seconds.
+                if (
+                    self.last_unresolved_change < self.owner_scan
+                    and connection["upload"] == known.up
+                    and connection["download"] == known.down
+                ):
+                    continue
             if (
                 m.get("sourceIP")
                 and m.get("sourcePort")
@@ -286,6 +300,8 @@ class Collector:
 
     def run(self):
         failures = 0
+        polls = scans = 0
+        scan_seconds = 0.0
         runtime = self.runtime
         while not runtime.STOP.is_set():
             began = time.monotonic()
@@ -296,17 +312,26 @@ class Collector:
                 owners = {}
                 if needs_owner:
                     self.owner_scan = now
+                    scans += 1
+                    scan_started = time.monotonic()
                     try:
                         owners = runtime.socket_owners()
                     except (OSError, subprocess.TimeoutExpired):
                         # The snapshot still contains valid byte counters.
                         pass
+                    scan_seconds += time.monotonic() - scan_started
+                    if not owners:
+                        self.last_unresolved_change = now
                 self.ingest(d, owners, now)
                 failures = 0
+                polls += 1
                 with runtime.LOCK:
                     runtime.STATUS.update(
                         last_cycle_ms=round((time.monotonic() - began) * 1000, 2),
                         owner_scan=needs_owner,
+                        polls=polls,
+                        owner_scans=scans,
+                        owner_scan_ms=round(scan_seconds * 1000, 2),
                     )
             except Exception as e:  # noqa: BLE001 - report a failed poll and resume collection
                 failures += 1

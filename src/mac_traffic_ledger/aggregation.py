@@ -2,6 +2,8 @@
 
 import datetime as dt
 
+from .services import service_for
+
 
 def hour_start(timestamp):
     return int(
@@ -32,6 +34,10 @@ CREATE VIEW IF NOT EXISTS hourly AS
 CREATE TABLE IF NOT EXISTS node_daily(
     day TEXT, node TEXT, up INTEGER, down INTEGER, PRIMARY KEY(day,node)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS service_daily(
+    day TEXT, service TEXT, route TEXT, up INTEGER, down INTEGER,
+    PRIMARY KEY(day,service,route)
+) WITHOUT ROWID;
 """
 
 TARGET_FIELDS = "process, path, route, COALESCE(NULLIF(host,''),ip), ip, node, attribution='unknown'"
@@ -58,9 +64,22 @@ def rebuild_hours(db, start, end):
 
 def initialize(db):
     db.executescript(SCHEMA)
-    if db.execute("SELECT 1 FROM meta WHERE key='hourly_since'").fetchone():
-        return
     db.execute("BEGIN")
+    if not db.execute("SELECT 1 FROM meta WHERE key='hourly_since'").fetchone():
+        _backfill_hours(db)
+    if not db.execute("SELECT 1 FROM meta WHERE key='service_daily_ready'").fetchone():
+        # The marker commits with the backfill. Never rebuild from a shorter
+        # detail window on subsequent starts.
+        db.create_function("service_for", 1, service_for, deterministic=True)
+        db.execute("""
+            INSERT INTO service_daily
+            SELECT date(bucket,'unixepoch','localtime'),service_for(host),route,SUM(up),SUM(down)
+            FROM hourly GROUP BY 1,2,3
+        """)
+        db.execute("INSERT INTO meta VALUES('service_daily_ready','1')")
+
+
+def _backfill_hours(db):
     if "inbound" not in {r[1] for r in db.execute("PRAGMA table_info(connections)")}:
         db.execute(
             "ALTER TABLE connections ADD COLUMN inbound TEXT NOT NULL DEFAULT ''"
@@ -152,23 +171,24 @@ class Rollups:
             return
         hours = {}
         nodes = {}
+        services = {}
         for (hour, ident), (first, last, up, down) in self.pending.items():
             row = db.execute(
-                """SELECT c.target,c.route,t.node FROM connection_totals c
+                """SELECT c.target,c.route,t.node,t.host FROM connection_totals c
                    JOIN targets t ON t.id=c.target WHERE c.id=?""",
                 (ident,),
             ).fetchone()
             if row is None:
                 target = target_for(db, ident)
-                route, node = db.execute(
-                    "SELECT route,node FROM targets WHERE id=?", (target,)
+                route, node, host = db.execute(
+                    "SELECT route,node,host FROM targets WHERE id=?", (target,)
                 ).fetchone()
                 db.execute(
                     "INSERT INTO connection_totals VALUES(?,?,?,?,?,?,?)",
                     (ident, target, route, first, last, up, down),
                 )
             else:
-                target, route, node = row
+                target, route, node, host = row
                 db.execute(
                     "UPDATE connection_totals SET up=up+?,down=down+?,last_bucket=? WHERE id=?",
                     (up, down, last, ident),
@@ -176,10 +196,21 @@ class Rollups:
             key = hour, target
             sent, received, starts = hours.get(key, (0, 0, 0))
             hours[key] = sent + up, received + down, starts + int(row is None)
+            key = hour, service_for(host), route
+            sent, received = services.get(key, (0, 0))
+            services[key] = sent + up, received + down
             if route == "PROXY":
                 sent, received = nodes.get((hour, node), (0, 0))
                 nodes[hour, node] = sent + up, received + down
         db.executemany(ADD_HOUR, ((*key, *values) for key, values in hours.items()))
+        db.executemany(
+            """INSERT INTO service_daily VALUES(?,?,?,?,?)
+               ON CONFLICT(day,service,route) DO UPDATE SET up=up+excluded.up,down=down+excluded.down""",
+            (
+                (dt.date.fromtimestamp(hour).isoformat(), service, route, up, down)
+                for (hour, service, route), (up, down) in services.items()
+            ),
+        )
         db.executemany(
             """INSERT INTO node_daily VALUES(?,?,?,?)
                ON CONFLICT(day,node) DO UPDATE SET up=up+excluded.up,down=down+excluded.down""",

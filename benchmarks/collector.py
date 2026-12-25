@@ -6,12 +6,22 @@ PYTHONPATH=src python benchmarks/collector.py [path/to/previous_ledger.py]
 import importlib.util
 import json
 import pathlib
+import resource
 import sys
 import tempfile
 import time
 from contextlib import contextmanager
 
 from mac_traffic_ledger import ledger
+
+
+def peak_rss_mb():
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(peak * (1 if sys.platform == "darwin" else 1024) / 1e6, 2)
+
+
+def stored_bytes(directory):
+    return sum(path.stat().st_size for path in directory.glob("*.sqlite3*"))
 
 
 def snapshot(tick):
@@ -59,6 +69,7 @@ def measure(module, version):
         )
         now = 1800000000
         collector.ingest(snapshot(0), {}, now)
+        baseline = stored_bytes(module.DATA)
         commits.clear()
         if buffered:
             collector.db.set_trace_callback(
@@ -82,6 +93,8 @@ def measure(module, version):
                     "commits": len(commits),
                     "wall_ms": round(elapsed * 1000, 2),
                     "cpu_ms": round(cpu * 1000, 2),
+                    "peak_rss_mb": peak_rss_mb(),
+                    "storage_growth_bytes": stored_bytes(module.DATA) - baseline,
                     "overview_bytes": len(json.dumps(result).encode()),
                     "up": result["summary"]["up"],
                     "down": result["summary"]["down"],
@@ -93,9 +106,10 @@ def measure(module, version):
         module.connect = original
 
 
-if len(sys.argv) > 1:
-    spec = importlib.util.spec_from_file_location("previous", sys.argv[1])
-    previous = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(previous)
-    measure(previous, "previous")
-measure(ledger, "current")
+if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        spec = importlib.util.spec_from_file_location("previous", sys.argv[1])
+        previous = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(previous)
+        measure(previous, "previous")
+    measure(ledger, "current")

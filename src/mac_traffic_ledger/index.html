@@ -16,11 +16,13 @@
   </header>
   <main>
     <nav class="tabs" aria-label="账本页面">
-      <button data-view="overview" aria-current="page">使用概览</button>
-      <button data-view="connections">连接明细</button>
-      <button data-view="daily">每日账单</button>
-      <button data-view="analysis">异常分析</button>
-      <button data-view="budget">套餐预算</button>
+      <button data-view="overview" aria-current="page"><span>使用</span>概览</button>
+      <button data-view="connections">连接<span>明细</span></button>
+      <button data-view="daily"><span>每日</span>账单</button>
+      <button data-view="compare"><span>用量</span>对比</button>
+      <button data-view="analysis">异常<span>分析</span></button>
+      <button data-view="audit"><span>代理</span>审计</button>
+      <button data-view="budget"><span>套餐</span>预算</button>
     </nav>
     <section id="toolbar" class="toolbar" aria-label="筛选条件">
       <select id="range" aria-label="时间范围"><option value="today">今天</option><option value="hour">最近一小时</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="month">本月</option><option value="custom">自定义日期</option></select>
@@ -36,6 +38,7 @@
     <div id="filter" class="selection hidden"><span id="selectedName"></span><button id="clear" class="quiet">清除筛选</button></div>
     <section id="overview" data-section="overview">
       <div class="metrics"><div class="metric primary"><span class="label">总流量</span><strong id="total">—</strong><span class="caption">上下行合计，未乘节点倍率</span></div><div class="metric"><span class="label">上传</span><strong id="up">—</strong></div><div class="metric"><span class="label">下载</span><strong id="down">—</strong></div></div>
+      <p id="overviewCoverage" class="caption coverage-note"></p>
       <section id="trendPanel" class="trend-panel">
         <div class="section-heading"><h2>流量趋势</h2><span id="trendUnit" class="caption"></span></div>
         <div id="trendPlot" class="trend-plot">
@@ -83,8 +86,72 @@
       <div class="pagination"><button id="prev">← 上一页</button><span id="pageLabel"></span><button id="next">下一页 →</button></div>
     </section>
     <section id="dailyView" data-section="daily" class="panel hidden">
-      <div class="section-heading"><h2>每日进程账单</h2><span id="dailyTotal" class="count"></span></div>
+      <div class="section-heading">
+        <div class="target-switch" role="group" aria-label="账单维度">
+          <button id="dailyProcess" aria-pressed="true">每日进程账单</button>
+          <button id="dailyService" aria-pressed="false">服务排行</button>
+        </div>
+        <span id="dailyTotal" class="count"></span>
+      </div>
+      <p id="dailyCoverage" class="caption hidden"></p>
       <div id="daily" class="table-scroll"></div>
+    </section>
+    <section id="compareView" data-section="compare" class="panel hidden">
+      <div class="metrics">
+        <div class="metric"><span class="label">本期流量</span><strong id="currentTotal">—</strong><span class="caption" id="currentPeriod"></span></div>
+        <div class="metric"><span class="label">上期流量</span><strong id="previousTotal">—</strong><span class="caption" id="previousPeriod"></span></div>
+        <div class="metric"><span class="label">较上期增减</span><strong id="changeTotal">—</strong><span class="caption" id="changePercent"></span></div>
+      </div>
+      <p id="compareNote" class="caption coverage-note"></p>
+      <div class="columns report-block">
+        <section class="panel">
+          <h2>进程变化</h2>
+          <div id="compareProcesses" class="table-scroll ranking"></div>
+        </section>
+        <section class="panel">
+          <h2>服务变化</h2>
+          <div id="compareServices" class="table-scroll ranking"></div>
+        </section>
+      </div>
+    </section>
+    <section id="auditView" data-section="audit" class="panel hidden">
+      <div class="metrics">
+        <div class="metric"><span class="label">原始代理流量</span><strong id="auditRaw">—</strong></div>
+        <div class="metric"><span class="label">疑似重复估算</span><strong id="auditSuspected">—</strong></div>
+        <div class="metric"><span class="label">扣除后参考</span><strong id="auditEstimate">—</strong></div>
+      </div>
+      <div class="section-heading">
+        <div>
+          <p id="auditCoverage" class="caption coverage-note"></p>
+          <p class="caption"><span id="auditAttribution"></span> 疑似重复仅供核对，原始账单和套餐预估保持不变。</p>
+        </div>
+        <button id="loadPaths">查看中转路径</button>
+      </div>
+      <section id="pathReport" class="report-block hidden">
+        <div class="section-heading">
+          <div><h2 id="pathTitle">中转路径</h2><p id="pathNote" class="caption" role="status"></p></div>
+          <button id="allRelays" class="quiet hidden">查看全部中转</button>
+        </div>
+        <div id="pathResults" class="hidden">
+          <div id="relayPaths" class="table-scroll"></div>
+          <details id="relayDestinations">
+            <summary>查看服务去向</summary>
+            <div id="relayServices" class="table-scroll ranking"></div>
+          </details>
+        </div>
+      </section>
+      <section class="report-block">
+        <div class="section-heading">
+          <div><h2>疑似重复连接</h2><p class="caption">覆盖所选时段的全部代理进程。展开配对可核对连接 ID、时间和流量。</p></div>
+          <span id="pairCount" class="count"></span>
+        </div>
+        <div id="pairs"></div>
+        <div id="pairPages" class="pagination hidden">
+          <button id="prevPairs">← 上一页</button>
+          <span id="pairPageLabel"></span>
+          <button id="nextPairs">下一页 →</button>
+        </div>
+      </section>
     </section>
     <section id="analysisView" data-section="analysis" class="panel hidden">
       <div class="section-heading">
@@ -107,10 +174,13 @@
         <div><h2>代理套餐</h2><p id="cycle" class="caption"></p></div>
         <div class="budget-actions">
           <button id="refreshBudget" class="quiet">刷新</button>
-          <button id="editBudget">套餐设置</button>
+          <button id="editBudget" disabled>套餐设置</button>
         </div>
       </div>
-      <p id="storageNote" class="caption hidden">浏览器未允许保存，本次设置只在当前页面有效。</p>
+      <div id="storageNote" class="selection hidden">
+        <span>此浏览器存有旧套餐设置。当前按默认值估算，可导入并核对后保存到本机。</span>
+        <button id="importBudget" class="quiet">导入旧设置</button>
+      </div>
       <div class="metrics">
         <div class="metric"><span class="label">实际传输</span><strong id="actual">—</strong></div>
         <div class="metric"><span class="label">预估计费</span><strong id="estimated">—</strong></div>
@@ -122,6 +192,17 @@
         <div class="usage-labels"><span id="allowance"></span><span id="forecast"></span></div>
         <p id="coverage" class="caption"></p>
       </div>
+      <section class="reconciliation">
+        <div class="section-heading">
+          <div><h2>服务商对账</h2><p id="readingTime" class="caption"></p></div>
+          <button id="recordUsage" disabled>录入用量</button>
+        </div>
+        <dl id="reading" class="hidden">
+          <div><dt>服务商本期已用</dt><dd id="providerAmount"></dd></div>
+          <div><dt>录入时本机预估计费</dt><dd id="localAmount"></dd></div>
+          <div><dt>差额（服务商 − 本机）</dt><dd id="readingDifference"></dd></div>
+        </dl>
+      </section>
       <div class="section-heading">
         <div><h2>节点用量</h2><p class="caption">按设置的倍率估算本期代理流量，实际扣费以服务商为准。</p></div>
       </div>
@@ -133,12 +214,18 @@
             <label>每月额度（MB）<input id="quotaInput" type="number" min="0.01" step="any" required></label>
             <label>每月重置日<input id="dayInput" type="number" min="1" max="31" step="1" required></label>
           </div>
-          <p class="caption">当月没有该日期时，按月末重置。设置保存在当前浏览器中。</p>
+          <p class="caption">当月没有该日期时，按月末重置。保存后，本机网页与命令行共用这些设置。</p>
+          <label class="provider-field">服务商本期已用（MB，可选）
+            <input id="providerInput" type="number" min="0" step="any" placeholder="留空保留本期对账">
+          </label>
+          <p class="caption">按保存时的本机预估计费计算差额。每期保留最近一次录入。</p>
+          <label id="clearReadingLabel" class="hidden"><input id="clearReading" type="checkbox"> 删除本期对账记录</label>
           <h3>节点倍率</h3>
           <div id="rateFields"></div>
+          <p id="budgetError" class="error hidden" role="alert"></p>
           <div class="dialog-actions">
             <button type="button" class="quiet" id="cancelBudget">取消</button>
-            <button type="submit">保存设置</button>
+            <button type="submit" id="saveBudget">保存设置</button>
           </div>
         </form>
       </dialog>

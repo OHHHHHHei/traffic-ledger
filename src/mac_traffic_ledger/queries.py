@@ -6,59 +6,18 @@ import math
 import threading
 import time
 from collections import OrderedDict
-from functools import lru_cache
 
+from . import audit, periods, plans
 from .aggregation import hour_start
 from .attribution import process_role
-from .insights import analyze, budget
+from .insights import analyze
+from .services import DOMAINS, SERVICE_NAMES, service_for  # noqa: F401 - re-exported
 
 PAGE_SIZE = 50
 RANKING_PAGES = 5
 RANKING_TTL = 120
 RANKINGS = OrderedDict()
 RANKING_LOCK = threading.Lock()
-
-DOMAINS = {
-    "ChatGPT / OpenAI": (
-        "chatgpt.com",
-        "openai.com",
-        "oaistatic.com",
-        "oaiusercontent.com",
-    ),
-    "Claude / Anthropic": (
-        "claude.ai",
-        "claude.com",
-        "anthropic.com",
-        "claudeusercontent.com",
-    ),
-    "GitHub": ("github.com", "githubusercontent.com", "githubassets.com", "github.io"),
-    "YouTube": ("youtube.com", "youtu.be", "googlevideo.com", "ytimg.com"),
-    "Google": (
-        "google.com",
-        "googleapis.com",
-        "gstatic.com",
-        "googleusercontent.com",
-        "gvt1.com",
-    ),
-    "Apple": ("apple.com", "icloud.com", "mzstatic.com"),
-    "Microsoft": ("microsoft.com", "windows.net", "live.com", "office.com", "sfx.ms"),
-    "Magpie": ("usemagpie.ai",),
-}
-SERVICE_NAMES = {
-    domain: name for name, domains in DOMAINS.items() for domain in domains
-}
-
-
-@lru_cache(maxsize=4096)
-def service_for(host):
-    domain = host.rstrip(".").lower()
-    if not domain or ":" in domain or domain.replace(".", "").isdigit():
-        return "IP 或未记录域名"
-    while domain:
-        if domain in SERVICE_NAMES:
-            return SERVICE_NAMES[domain]
-        domain = domain.partition(".")[2]
-    return "其他域名"
 
 
 def target_filter(options):
@@ -126,11 +85,9 @@ def connection_filter(where):
     return f"target IN (SELECT id FROM targets WHERE {where})"
 
 
-def _rank(db, where, args, block, page_size):
+def connection_source(where, args):
     # A lifetime total is valid only for IDs wholly inside the selection.
     # For the few IDs crossing either boundary, sum just the selected minutes.
-    block_size = RANKING_PAGES * page_size
-    params = dict(args, limit=block_size, offset=block * block_size)
     where = connection_filter(where)
     if args["end"] - args["start"] < 86400:
         source = f"""
@@ -150,6 +107,13 @@ def _rank(db, where, args, block, page_size):
               AND s.bucket>=:start AND s.bucket<:end AND {where}
             GROUP BY t.id
         """
+    return source
+
+
+def _rank(db, where, args, block, page_size):
+    block_size = RANKING_PAGES * page_size
+    params = dict(args, limit=block_size, offset=block * block_size)
+    source = connection_source(where, args)
     # Let SQLite keep only the largest rows during sorting. Materializing a month
     # of IDs here would create a temporary result with hundreds of thousands of rows.
     count = db.execute(f"SELECT COUNT(*) FROM ({source})", params).fetchone()[0]
@@ -402,18 +366,56 @@ def query(db, q, directory):
     return read(db, opts, directory)
 
 
+def _audit_totals(db, start, end):
+    # No need to sort all destinations, count connection IDs or build a trend.
+    args = {"start": start, "end": end}
+    if end - start > 86400 and db.execute("SELECT 1 FROM samples LIMIT 1").fetchone():
+        source = _traffic_source(db, args)
+    else:
+        source = """SELECT s.up, s.down, t.target FROM samples s JOIN connection_totals t ON s.id=t.id
+                    WHERE s.bucket>=:start AND s.bucket<:end"""
+    raw = unknown = relay = 0
+    for name, unidentified, amount in db.execute(
+        f"""
+        WITH traffic AS ({source})
+        SELECT process,unknown,SUM(up+down) FROM traffic
+        JOIN targets ON targets.id=traffic.target
+        WHERE route='PROXY' GROUP BY process,unknown
+    """,
+        args,
+    ):
+        raw += amount
+        if unidentified:
+            unknown += amount
+        if process_role(name) == "relay":
+            relay += amount
+    return raw, unknown, relay
+
+
+def audit_report(db, start, end, process=None, limit=10, *, with_paths=True, page=0):
+    raw, unknown, relay = _audit_totals(db, start, end)
+    matched = audit.audit(db, start, end, (page + 1) * limit)
+    matched["pairs"] = matched["pairs"][page * limit :]
+    if with_paths:
+        matched["explanation"] = audit.explain(db, start, end, "PROXY", process, limit)
+    return dict(
+        matched,
+        raw_bytes=raw,
+        estimated_bytes=raw - matched["suspected_bytes"],
+        unknown_bytes=unknown,
+        relay_bytes=relay,
+        coverage=periods.coverage(db, start, end),
+    )
+
+
 def read(db, opts, directory, *, page_size=PAGE_SIZE):
     now = time.time()
     view = opts.get("view", "overview")
     meta = dict(db.execute("SELECT key,value FROM meta"))
     if view == "budget":
-        result = budget(
-            db,
-            now,
-            float(opts.get("quota_mb", 300000)),
-            int(opts.get("reset_day", 1)),
-            json.loads(opts.get("rates", "{}")),
-        )
+        fields = {"quota_mb": float, "reset_day": int, "rates": json.loads}
+        overrides = {k: convert(opts[k]) for k, convert in fields.items() if k in opts}
+        result = plans.current(db, directory, now, **overrides)
         return dict(result, meta=meta)
     start = float(opts.get("start", now - 86400))
     end = float(opts.get("end", now + 60))
@@ -421,7 +423,30 @@ def read(db, opts, directory, *, page_size=PAGE_SIZE):
         raise ValueError("Invalid date range")
     start = int(start) // 60 * 60
     end = int(end) // 60 * 60 + 60
+    route = opts.get("route", "PROXY")
+    if view == "compare":
+        return dict(periods.compare(db, start, end, route), meta=meta)
+    if view == "explain":
+        return dict(
+            audit.explain(db, start, end, route, opts.get("process_name")), meta=meta
+        )
+    if view == "audit":
+        limit = min(100, max(1, int(opts.get("limit", 10))))
+        return dict(
+            audit_report(
+                db,
+                start,
+                end,
+                opts.get("process_name"),
+                limit,
+                page=max(0, int(opts.get("page", 0))),
+                with_paths=opts.get("paths") != "0",
+            ),
+            meta=meta,
+        )
     if view == "daily":
+        if opts.get("by") == "service":
+            return dict(periods.service_days(db, start, end, route), meta=meta)
         return {"rows": daily_rows(db, start, end, opts), "meta": meta}
     if view == "analysis":
         return dict(analyze(db, start, end, opts.get("route", "PROXY")), meta=meta)
@@ -432,4 +457,8 @@ def read(db, opts, directory, *, page_size=PAGE_SIZE):
     args.update(start=max(start, oldest) if oldest is not None else end, end=end)
     if view == "connections":
         return connection_page(db, where, args, opts, directory, page_size)
-    return dict(overview(db, start, end, where, args), meta=meta)
+    return dict(
+        overview(db, start, end, where, args),
+        meta=meta,
+        coverage=periods.coverage(db, start, end, now),
+    )

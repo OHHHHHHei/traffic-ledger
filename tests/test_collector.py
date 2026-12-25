@@ -98,6 +98,22 @@ class CollectorTests(unittest.TestCase):
                 {"INTERNAL": 30, "PROXY": 15},
             )
 
+    def test_idle_unresolved_retries_once_and_resumes_on_traffic(self):
+        collector = self.collector
+        idle = snapshot(100)
+        collector.owner_scan = self.now
+        collector.ingest(idle, {}, self.now)
+        self.assertTrue(collector.needs_owners(idle["connections"], self.now + 10))
+        collector.owner_scan = self.now + 10
+        collector.ingest(idle, {}, self.now + 10)
+        collector.ingest(idle, {}, self.now + 30)
+        self.assertFalse(collector.needs_owners(idle["connections"], self.now + 31))
+        busy = snapshot(130)
+        self.assertTrue(collector.needs_owners(busy["connections"], self.now + 31))
+        collector.ingest(busy, {}, self.now + 31)
+        with ledger.connect() as db:
+            self.assertEqual(db.execute("SELECT SUM(up) FROM daily").fetchone()[0], 30)
+
     def test_late_identification_and_owner_retry(self):
         self.collector.ingest(snapshot(0), {}, self.now)
         self.collector.owner_scan = self.now

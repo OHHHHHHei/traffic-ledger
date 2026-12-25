@@ -1,9 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
 - Add the read-only `traffic-ledger` CLI and a companion agent skill. Queries return versioned JSON from saved data, including when the collector is offline.
-- Filter by process and service, page through connections and all anomaly matches, and distinguish missing history from empty results. Existing 0.3 ledgers need no migration.
+- Filter by process and service, page through all connection and anomaly matches, and diagnose local collection with `traffic-ledger doctor`.
+- Audit potential duplicate observations in older proxy history without modifying the records or the budget. Explain relay traffic using recorded owners, inbound types, exit nodes and destination services.
+- Compare consecutive periods by process and service. Backfill the new daily service totals once from retained hourly data and update them alongside the original daily ledger.
+- Align the dashboard and CLI to the same 60-minute window. Report unsampled minutes and the longest gap in each time range.
+- Share local plan settings across the dashboard and CLI. Compare manually entered provider usage with a point-in-time estimate for each billing cycle.
+- Skip repeated scans for idle unidentified sockets and add synthetic collection and 30-day query benchmarks to CI.
 
 ## 0.3.0
 

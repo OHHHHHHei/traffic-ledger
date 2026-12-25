@@ -6,7 +6,9 @@ const esc = value => String(value ?? '').replace(/[&<>"']/g, c =>
 
 let view = 'overview';
 let filters = {};
-let eventRange = null;
+let focusRange = null;
+let dailyService = false;
+const pairPageSize = 10;
 let paginationRange = null;
 let page = 0;
 let generation = 0;
@@ -35,6 +37,10 @@ function bytes(n) {
   return (mb > 0 && mb < 0.01 ? '＜0.01' : mb.toFixed(2)) + ' MB';
 }
 
+function signedBytes(n) {
+  return (n > 0 ? '+' : n < 0 ? '−' : '') + bytes(Math.abs(n));
+}
+
 function date(n) {
   return new Date(n * 1000).toLocaleString('zh-CN', {hour12:false});
 }
@@ -50,8 +56,14 @@ function shortDate(n, seconds = false) {
   });
 }
 
+function minuteSpan(start, end, format = shortDate) {
+  return format(start) + (Math.floor(start / 60) === Math.floor(end / 60)
+    ? ' 这一分钟' : ' 至 ' + format(end));
+}
+
 function selectedRange() {
-  if (eventRange) return eventRange;
+  // Drill-down intervals are half-open. The API includes the final minute.
+  if (focusRange) return [focusRange.start, focusRange.end - 1];
   const range = $('range').value;
   let end = new Date();
   let start = new Date(end);
@@ -59,7 +71,7 @@ function selectedRange() {
     start = new Date($('from').value + 'T00:00:00');
     end = new Date($('to').value + 'T23:59:59');
   } else if (range === 'hour') {
-    start = new Date(+end - 3600000);
+    start = new Date((Math.floor(+end / 60000) - 59) * 60000);
   } else {
     // Count local calendar dates, including today, even across a DST boundary.
     if (range === 'month') start.setDate(1);
@@ -72,32 +84,49 @@ function selectedRange() {
   return [+start / 1000, +end / 1000];
 }
 
+function searchable() {
+  return view === 'overview' || view === 'connections' || (view === 'daily' && !dailyService);
+}
+
 function params(reuseRanking = false) {
-  if (view === 'budget') return budgetParams();
+  if (view === 'budget') return new URLSearchParams({view});
   const [start, end] = paginationRange || selectedRange();
-  if (view === 'connections') paginationRange = [start, end];
-  const query = new URLSearchParams({start, end, route:$('route').value, view, page});
-  if (view !== 'analysis') query.set('search', $('search').value);
-  if (filters.process) query.set('process', JSON.stringify(filters.process));
+  if (view === 'connections' || view === 'audit') paginationRange = [start, end];
+  const route = view === 'audit' ? 'PROXY' : $('route').value;
+  const query = new URLSearchParams({start, end, route, view});
+  if (view === 'audit') {
+    query.set('paths', '0');
+    query.set('page', page);
+    query.set('limit', pairPageSize);
+  }
+  if (view === 'daily' && dailyService) query.set('by', 'service');
+  if (searchable()) query.set('search', $('search').value);
+  if (filters.process?.length === 1) query.set('process_name', filters.process[0]);
+  else if (filters.process) query.set('process', JSON.stringify(filters.process));
   if (filters.host) query.set('host', filters.host);
   if (filters.service) query.set('service', filters.service);
-  if (view === 'connections' && reuseRanking) query.set('reuse_ranking', '1');
+  if (view === 'connections') {
+    query.set('page', page);
+    if (reuseRanking) query.set('reuse_ranking', '1');
+  }
   return query;
 }
 
 function displayPeriod(query) {
   const start = Number(query.get('start'));
   const end = Number(query.get('end'));
-  if (view === 'daily') {
-    $('period').textContent = day(start) + ' 至 ' + day(end) + ' · 按自然日汇总';
+  if (view === 'daily' || view === 'compare') {
+    $('period').textContent = day(start) + ' 至 ' + day(end)
+      + (view === 'daily' ? ' · 按自然日汇总' : ' · 与此前相同天数的自然日对比');
     return;
   }
   const stamp = n => new Date(n * 1000).toLocaleString('zh-CN', {
     year:'numeric', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', hour12:false
   });
-  const label = eventRange ? '事件时段 ' : '';
+  const label = focusRange ? focusRange.label + ' ' : '';
   const retained = start < Date.now() / 1000 - 30 * 86400;
-  $('period').textContent = label + stamp(start) + ' 至 ' + stamp(end)
+  $('period').textContent = label + minuteSpan(start, end, stamp)
+    + (view === 'audit' ? ' · 仅代理' : '')
     + (retained ? ' · 仅含最近 30 天的明细，较早的汇总请查看每日账单' : '');
 }
 
@@ -132,14 +161,13 @@ function updateState(d) {
   if (s.error) showError('采集器：' + s.error);
 }
 
-function setView(next) {
+function setView(next, relay = '') {
   view = next;
-  const wholeDays = view === 'analysis' || view === 'daily';
+  const wholeDays = view === 'analysis' || view === 'daily' || view === 'compare';
   const budget = view === 'budget';
-  if (wholeDays || budget) {
-    filters = {};
-    eventRange = null;
-  }
+  const processBill = view === 'daily' && !dailyService;
+  if (wholeDays || budget || view === 'audit') filters = {};
+  if (wholeDays || budget) focusRange = null;
   if (wholeDays && $('range').value === 'hour') $('range').value = 'today';
   $('range').querySelector('[value="hour"]').disabled = wholeDays;
   document.querySelectorAll('[data-view]').forEach(b =>
@@ -148,34 +176,35 @@ function setView(next) {
     panel.classList.toggle('hidden', panel.dataset.section !== view));
   $('toolbar').classList.toggle('hidden', budget);
   $('period').classList.toggle('hidden', budget);
-  $('search').classList.toggle('hidden', view === 'analysis');
+  $('route').classList.toggle('hidden', view === 'audit');
+  $('search').classList.toggle('hidden', !searchable());
   $('search').placeholder = view === 'daily' ? '搜索进程名称或路径…' : '搜索进程、域名或 IP…';
-  $('export').classList.toggle('hidden', view !== 'connections' && view !== 'daily');
+  $('export').classList.toggle('hidden', view !== 'connections' && !processBill);
   $('export').textContent = view === 'daily' ? '导出筛选账单 CSV' : '导出本页 CSV';
   resetFilters();
+  if (relay) loadPaths(relay);
 }
 
 function updateSelection() {
-  const custom = $('range').value === 'custom' && !eventRange;
-  $('range').classList.toggle('hidden', !!eventRange);
+  const custom = $('range').value === 'custom' && !focusRange;
+  $('range').classList.toggle('hidden', !!focusRange);
   $('from').classList.toggle('hidden', !custom);
   $('to').classList.toggle('hidden', !custom);
   const labels = [];
   if (filters.process) labels.push('进程 / ' + filters.process[0]);
   if (filters.host) labels.push('目标 / ' + filters.host);
   if (filters.service) labels.push('服务 / ' + filters.service);
-  if (eventRange && !labels.length) labels.push('已限定事件时段');
+  if (focusRange && !labels.length) labels.push('已限定' + focusRange.label);
   $('filter').classList.toggle('hidden', !labels.length);
   $('selectedName').textContent = labels.join('　·　');
-  $('clear').textContent = eventRange ? '清除事件筛选' : '清除筛选';
+  $('clear').textContent = focusRange?.label === '事件时段' ? '清除事件筛选' : '清除筛选';
 }
 
-function showEvent(event) {
-  filters = {process:event.process, host:event.host};
-  // Event intervals are half-open. The ledger accepts the inclusive last minute.
-  eventRange = [event.start, event.end - 1];
+function drillDown(next, {start, end}, label, selected) {
+  filters = selected;
+  focusRange = {start, end, label};
   $('search').value = '';
-  setView('connections');
+  setView(next);
 }
 
 function processName(row) {
@@ -202,22 +231,38 @@ function renderTargets(data) {
   });
 }
 
+function renderCoverage(id, coverage) {
+  const {recorded_minutes, expected_minutes, missing_minutes, longest_gap_minutes} = coverage;
+  $(id).textContent = !expected_minutes ? '所选时段暂无采样记录。'
+    : '采集覆盖 ' + recorded_minutes + ' / ' + expected_minutes + ' 分钟'
+    + (missing_minutes ? ' · 缺少 ' + missing_minutes + ' 分钟，最长连续缺失 ' + longest_gap_minutes + ' 分钟' : '');
+  $(id).classList.toggle('incomplete', coverage.partial);
+}
+
 function renderOverview(d) {
   const s = d.summary;
   $('total').textContent = bytes(s.up + s.down);
   $('up').textContent = bytes(s.up);
   $('down').textContent = bytes(s.down);
+  renderCoverage('overviewCoverage', d.coverage);
   $('processCount').textContent = d.processes.length + ' 个进程';
+  const withProxy = ['ALL', 'PROXY'].includes($('route').value);
   $('processes').innerHTML = table(['进程', '上传', '下载', '合计'], d.processes.map((r,i) =>
     '<tr><td><button class="process-link" data-process="' + i + '" aria-label="查看 ' + esc(r.process) + ' 的流量">'
     + '<span class="process-name">' + processName(r) + '</span>'
     + '<span class="path" title="' + esc(r.path) + '">' + esc(r.path || '路径未识别') + '</span>'
-    + '</button></td>' + trafficCells(r) + '</tr>'
+    + '</button>' + (r.role === 'relay' && withProxy
+      ? '<button class="target-link relay-link" data-relay="' + i + '" aria-label="查看 '
+        + esc(r.process) + ' 的代理中转路径">查看中转路径</button>' : '')
+    + '</td>' + trafficCells(r) + '</tr>'
   ));
   $('processes').querySelectorAll('[data-process]').forEach(b => b.onclick = () => {
     const r = d.processes[Number(b.dataset.process)];
     filters.process = [r.process, r.path];
     resetFilters();
+  });
+  $('processes').querySelectorAll('[data-relay]').forEach(b => b.onclick = () => {
+    setView('audit', d.processes[Number(b.dataset.relay)].process);
   });
   for (const button of [$('byHost'), $('byService')]) {
     button.onclick = () => {
@@ -279,10 +324,11 @@ function renderTrend(d) {
   // Keep chronological spacing even when no connections transferred data in a bucket.
   const points = new Map(d.trend.map(r=>[r.bucket,r]));
   const first = d.trend_origin ?? Math.floor(d.range[0] / d.trend_step) * d.trend_step;
-  const last = Math.min(d.range[1], Math.floor(Date.now() / 1000));
+  const now = Math.floor(Date.now() / 1000);
+  const last = Math.min(d.range[1], now);
   const previousBin = trendBins[activeBin];
   const bins=[];
-  for(let bucket=first;bucket<last&&bins.length<122;bucket+=d.trend_step) {
+  for(let bucket=first;bucket<d.range[1]&&bucket<=now&&bins.length<122;bucket+=d.trend_step) {
     const point = points.get(bucket) || {up:0,down:0};
     bins.push({start:Math.max(bucket,d.range[0]),end:Math.min(last,bucket+d.trend_step),up:point.up,down:point.down});
   }
@@ -310,7 +356,7 @@ function renderConnections(d) {
       ];
       return cells([
         processName(r) + '<span class="path">PID ' + esc(r.pid || '未记录') + '</span>',
-        '<span class="domain">' + esc(r.host || r.ip) + ':' + esc(r.dport) + '</span>',
+        '<span class="domain">' + esc(r.host || r.ip || '未记录') + (r.dport ? ':' + esc(r.dport) : '') + '</span>',
         esc(r.route) + '<span class="path" title="' + esc(r.node) + '">' + esc(r.node) + '</span>',
         bytes(r.up), bytes(r.down),
         '<details class="connection-details"><summary>详情</summary><dl>'
@@ -325,7 +371,16 @@ function renderConnections(d) {
 }
 
 function renderDaily(d) {
-  $('dailyTotal').textContent = bytes(d.rows.reduce((sum,r) => sum + r.up + r.down, 0));
+  const rows = dailyService ? d.services : d.rows;
+  $('dailyTotal').textContent = bytes(rows.reduce((sum,r) => sum + r.up + r.down, 0));
+  $('dailyCoverage').classList.toggle('hidden', !dailyService);
+  if (dailyService) {
+    $('dailyCoverage').textContent = serviceCoverage(d);
+    $('daily').innerHTML = table(['服务', '上传', '下载', '合计'], rows.map(r =>
+      '<tr><td>' + esc(r.service) + '</td>' + trafficCells(r) + '</tr>'
+    ));
+    return;
+  }
   $('daily').innerHTML = table(['日期', '进程 / 路径', '路由', '上传', '下载', '合计'], d.rows.map(r => cells([
     esc(r.day), esc(r.process) + '<span class="path" title="' + esc(r.path) + '">' + esc(r.path) + '</span>',
     esc(r.route), bytes(r.up), bytes(r.down), bytes(r.up + r.down)
@@ -334,16 +389,22 @@ function renderDaily(d) {
 
 function renderResult(data) {
   const render = {overview:renderOverview, connections:renderConnections, daily:renderDaily,
-    analysis:renderAnalysis, budget:renderBudget};
+    analysis:renderAnalysis, budget:renderBudget, compare:renderCompare, audit:renderAudit};
   render[view](data);
 }
 
 function recentKey(query) {
   const range = $('range').value;
   return JSON.stringify([
-    view, page, query.get('route'), query.get('search'), filters, eventRange, range,
+    view, page, query.get('route'), query.get('search'), filters, focusRange, range,
     range === 'custom' ? [$('from').value, $('to').value] : new Date().toDateString()
   ]);
+}
+
+async function readData(query, signal) {
+  const response = await fetch('/api/data?' + query, {signal});
+  if (!response.ok) throw Error('读取失败（' + response.status + '），请稍后重试。');
+  return response.json();
 }
 
 async function refresh(showLoading = true, reuseRanking = false) {
@@ -366,9 +427,7 @@ async function refresh(showLoading = true, reuseRanking = false) {
       renderResult(cached.data);
       loading.textContent = '正在更新 · 当前显示 ' + shortDate(cached.at / 1000) + ' 读取的数据';
     }
-    const response = await fetch('/api/data?' + query, {signal:request.signal});
-    if (!response.ok) throw Error('读取失败（' + response.status + '），请稍后重试。');
-    const data = await response.json();
+    const data = await readData(query, request.signal);
     if (ticket !== generation) return;
     $('error').classList.add('hidden');
     updateState(data);
@@ -395,6 +454,7 @@ function resetFilters() {
   clearTimeout(debounce);
   page = 0;
   paginationRange = null;
+  resetPaths();
   updateSelection();
   refresh();
 }
@@ -406,15 +466,24 @@ $('search').oninput = () => {
 };
 $('clear').onclick = () => {
   filters = {};
-  eventRange = null;
+  focusRange = null;
   resetFilters();
 };
 $('refresh').onclick = resetFilters;
-$('prev').onclick = () => {
+$('loadPaths').onclick = $('allRelays').onclick = () => loadPaths();
+for (const id of ['dailyProcess', 'dailyService']) {
+  $(id).onclick = () => {
+    dailyService = id === 'dailyService';
+    $('dailyProcess').setAttribute('aria-pressed', String(!dailyService));
+    $('dailyService').setAttribute('aria-pressed', String(dailyService));
+    setView('daily');
+  };
+}
+$('prev').onclick = $('prevPairs').onclick = () => {
   page = Math.max(0, page - 1);
   refresh(true, true);
 };
-$('next').onclick = () => {
+$('next').onclick = $('nextPairs').onclick = () => {
   page++;
   refresh(true, true);
 };
@@ -431,6 +500,7 @@ let resumeRequest = false;
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) {
     clearTimeout(refreshTimer);
+    if (pathRequest) resetPaths();
     if (request) {
       resumeRequest = true;
       request.abort();
