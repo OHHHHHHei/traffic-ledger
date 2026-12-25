@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Add the read-only `traffic-ledger` CLI and a companion agent skill. Queries return versioned JSON from saved data, including when the collector is offline.
+- Filter by process and service, page through connections and all anomaly matches, and distinguish missing history from empty results. Existing 0.3 ledgers need no migration.
+
 ## 0.3.0
 
 - Align 7-day and 30-day presets to local calendar dates across the dashboard and daily ledger.

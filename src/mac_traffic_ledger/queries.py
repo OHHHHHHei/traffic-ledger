@@ -81,6 +81,12 @@ def target_filter(options):
             raise ValueError("Invalid process filter")
         terms.append("process=:name AND path=:path")
         args["name"], args["path"] = process
+    elif options.get("process_name"):
+        terms.append("process=:name COLLATE NOCASE")
+        args["name"] = options["process_name"]
+        if "path" in options:
+            terms.append("path=:path")
+            args["path"] = options["path"]
     if options.get("host"):
         terms.append("host=:host")
         args["host"] = options["host"]
@@ -100,6 +106,9 @@ def daily_rows(db, start, end, options):
     if options.get("search"):
         terms.append("(process LIKE ? OR path LIKE ?)")
         args.extend(["%" + options["search"][:200] + "%"] * 2)
+    if options.get("process_name"):
+        terms.append("process=? COLLATE NOCASE")
+        args.append(options["process_name"])
     return [
         dict(r)
         for r in db.execute(
@@ -117,11 +126,11 @@ def connection_filter(where):
     return f"target IN (SELECT id FROM targets WHERE {where})"
 
 
-def _rank(db, where, args, block):
+def _rank(db, where, args, block, page_size):
     # A lifetime total is valid only for IDs wholly inside the selection.
     # For the few IDs crossing either boundary, sum just the selected minutes.
-    offset = block * RANKING_PAGES * PAGE_SIZE
-    params = dict(args, limit=RANKING_PAGES * PAGE_SIZE, offset=offset)
+    block_size = RANKING_PAGES * page_size
+    params = dict(args, limit=block_size, offset=block * block_size)
     where = connection_filter(where)
     if args["end"] - args["start"] < 86400:
         source = f"""
@@ -151,10 +160,10 @@ def _rank(db, where, args, block):
     return count, ranked
 
 
-def connection_page(db, where, args, options, directory):
+def connection_page(db, where, args, options, directory, page_size=PAGE_SIZE):
     page = max(0, int(options.get("page", 0)))
     block = page // RANKING_PAGES
-    key = directory, where, tuple(args.items()), block
+    key = directory, where, tuple(args.items()), block, page_size
     with RANKING_LOCK:
         entry = RANKINGS.get(key) if options.get("reuse_ranking") == "1" else None
         if entry and time.monotonic() - entry[0] < RANKING_TTL:
@@ -163,7 +172,7 @@ def connection_page(db, where, args, options, directory):
             entry = None
     if entry is None:
         ranked_at = time.time()
-        count, ranked = _rank(db, where, args, block)
+        count, ranked = _rank(db, where, args, block, page_size)
         entry = time.monotonic(), ranked_at, count, ranked
         with RANKING_LOCK:
             RANKINGS[key] = entry
@@ -171,8 +180,8 @@ def connection_page(db, where, args, options, directory):
             while len(RANKINGS) > 8:
                 RANKINGS.popitem(last=False)
     _, ranked_at, count, ranked = entry
-    offset = page % RANKING_PAGES * PAGE_SIZE
-    picked = ranked[offset : offset + PAGE_SIZE]
+    offset = page % RANKING_PAGES * page_size
+    picked = ranked[offset : offset + page_size]
     records = []
     if picked:
         placeholders = ",".join("?" for _ in picked)
@@ -197,7 +206,7 @@ def connection_page(db, where, args, options, directory):
         "connections": records,
         "count": count,
         "page": page,
-        "page_size": PAGE_SIZE,
+        "page_size": page_size,
         "ranked_at": ranked_at,
     }
 
@@ -390,6 +399,10 @@ def overview(db, start, end, where, args):
 
 def query(db, q, directory):
     opts = {key: values[0] for key, values in q.items()}
+    return read(db, opts, directory)
+
+
+def read(db, opts, directory, *, page_size=PAGE_SIZE):
     now = time.time()
     view = opts.get("view", "overview")
     meta = dict(db.execute("SELECT key,value FROM meta"))
@@ -418,5 +431,5 @@ def query(db, q, directory):
     oldest = db.execute("SELECT MIN(bucket) FROM samples").fetchone()[0]
     args.update(start=max(start, oldest) if oldest is not None else end, end=end)
     if view == "connections":
-        return connection_page(db, where, args, opts, directory)
+        return connection_page(db, where, args, opts, directory, page_size)
     return dict(overview(db, start, end, where, args), meta=meta)

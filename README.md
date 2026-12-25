@@ -2,9 +2,9 @@
 
 **查看每个进程通过代理传了多少数据，以及流量去了哪里。**
 
-面向 macOS + Mihomo / Clash Verge Rev 的本地流量账本。Python 标准库采集器、SQLite 历史数据库和内置网页，无运行时第三方依赖。独立社区项目，与 Clash、Mihomo 或 Clash Verge Rev 无隶属关系。
+面向 macOS + Mihomo / Clash Verge Rev 的本地流量账本。可以在网页上查看，也可以让有本机终端权限的 [Agent 直接查账](#agent-native)。采集器、SQLite 数据库和只读命令行都使用 Python 标准库，无运行时第三方依赖。
 
-> 当前为 0.3.0，适合个人使用。按连接采样，不是精确计费器；无法补回安装前的历史。仅统计经过 Mihomo 的连接，不是整机网卡监控。
+> 仅统计安装后经过 Mihomo 的连接。采样结果适合分析用量，实际扣费以服务商账单为准。Traffic Ledger 是独立社区项目，与 Clash、Mihomo 或 Clash Verge Rev 无隶属关系。
 
 ## 功能
 
@@ -15,6 +15,7 @@
 - 分析用量突增、大额上传、集中下载、持续传输与新域名，点击事件查看对应时段的连接。
 - 配置每月额度、重置日和节点倍率，查看本期传输、预估扣费、剩余额度和周期预测。
 - 连接明细保留 30 天，每日进程汇总长期保存。
+- 提供 `traffic-ledger` 命令和 [Agent Skill](skills/traffic-ledger/SKILL.md)，按需返回精简 JSON，无需额外常驻服务。
 - 登录自动启动；关闭网页不停止记录。
 - 显示未知进程流量、采样差额和运行中的采样中断。
 - 暖白与陶土色界面，支持系统 / 浅色 / 深色主题；无远程字体或前端依赖。
@@ -46,6 +47,60 @@ PYTHONPATH=src python3 -m mac_traffic_ledger.ledger
 ```
 
 不要同时运行前台实例和后台服务，否则会发生端口冲突。
+
+## Agent Native
+
+`traffic-ledger` 按需以只读模式查询本机 SQLite 账本，输出 JSON 后退出。采集器离线时也能查已有记录。启动采集器用 `mac-traffic-ledger`，两条命令用途不同。
+
+### 安装与接入
+
+按快速开始安装后，在已激活虚拟环境的另一个终端运行 `traffic-ledger status`。已有 0.3 账本的用户更新到最新 `main` 后，在项目根目录重新运行以下命令即可添加查询入口，无需重启采集器。
+
+```sh
+.venv/bin/python -m pip install -e .
+.venv/bin/traffic-ledger status
+```
+
+首次使用需先运行一次 0.3 或更新版本的采集器建立账本。查询其他数据目录可设置 `LEDGER_DATA`。查询命令不会创建缺失的数据库。
+
+要让 Agent 在项目目录外也能查账，可以在 `~/.local/bin` 创建命令的符号链接，并将 [Skill](skills/traffic-ledger/SKILL.md) 链接到技能目录。以 Codex 为例，在项目根目录执行一次以下命令。
+
+```sh
+mkdir -p "$HOME/.local/bin" "$HOME/.codex/skills"
+ln -s "$PWD/.venv/bin/traffic-ledger" "$HOME/.local/bin/"
+ln -s "$PWD/skills/traffic-ledger" "$HOME/.codex/skills/"
+```
+
+确保 Agent 的 `PATH` 包含 `~/.local/bin`。在新会话里可以直接问「最近 7 天哪些进程的代理用量突然增加了？列出时段和主要去向。」其他能运行本机命令的 Agent 也可直接使用下列查询。
+
+### 常用查询
+
+| 目标 | 命令 |
+|---|---|
+| 最近采样时间和可查日期 | `traffic-ledger status` |
+| 最近 30 天代理总量、进程和服务前五名 | `traffic-ledger summary --range 30d --limit 5` |
+| 按可执行文件路径拆分同名进程 | `traffic-ledger processes --details --range 7d` |
+| 某进程访问的服务 | `traffic-ledger services --process magpie --range 7d` |
+| 昨天某服务的目标地址和节点 | `traffic-ledger hosts --service ChatGPT --range yesterday` |
+| 过去一小时的直连趋势 | `traffic-ledger trend --route direct --range 1h` |
+| 近 7 天的异常时段与触发原因 | `traffic-ledger anomalies --range 7d --details` |
+| 某进程访问特定服务的最大连接 | `traffic-ledger connections --process magpie --service ChatGPT --range 30d --limit 5` |
+| 用长期每日汇总查某月进程排行 | `traffic-ledger daily --by-process --start 2026-01-01 --end 2026-02-01` |
+| 按额度、重置日和节点倍率估算本期余量 | `traffic-ledger budget --quota-mb 300000 --reset-day 1 --rates '{"Example":1.5}'` |
+
+不带参数的 `traffic-ledger` 返回今天的代理概览。用 `traffic-ledger <子命令> --help` 查看可选参数。
+
+- 默认只查代理。可用 `--route direct`、`--route internal` 或 `--route all` 查看直连、内部转发或全部路由。套餐只统计代理，命令行使用默认值或显式参数，网页自定义设置保存在浏览器中。
+- 日期按本机时区计算，包含 `--start`，排除 `--end`。每日账单和异常分析按整天查询，明细查询还接受精确到分钟的 ISO 时间。`--range 1h` 选取最近 60 分钟，含当前分钟。
+- 排查异常时，把事件的 `start` 和 `end_exclusive` 分别传给 `connections --start` 和 `--end`，沿用对应路由、进程与路径或目标域名。连接加 `--details` 可查看路径、IP、端口、规则和节点。
+
+### JSON 结果
+
+成功时标准输出为单个 JSON 对象，`schema_version` 为 1，`*_mb` 使用十进制 MB。错误以 JSON 写入标准错误，退出码 1 表示数据库错误，2 表示参数错误。
+
+- `stale` 表示缺少采样或最近采样分钟距今已达两分钟。`partial` 提示所选时段记录不足。每日账单的 `days_recorded` 是有记录的日期数，`days_matching` 是符合筛选的日期数。
+- 异常与连接支持 `--limit` 和 `--page`，页码从 1 开始。`has_more` 表示仍有下一页。`event_count` 统计所有命中事件，同一笔流量可能触发多条规则。
+- 进程与服务是同一批流量的两个维度，不能相加。`role: relay` 表示该进程可能代其他应用转发流量。
 
 ## 登录自动记录
 
@@ -86,7 +141,7 @@ python3 scripts/manage.py uninstall  # 停止并取消自动启动，保留数�
 
 ### 异常分析
 
-按流量显示每类最多 5 件事件，点击事件可查看对应时段、进程或目标的连接。以下阈值用于提示用量变化。
+网页按流量显示每类最多 5 条事件，点击事件可查看对应时段、进程或目标的连接。命令行可翻页查看全部事件。以下阈值用于提示用量变化。
 
 - 用量突增需要过去 7 天都有记录，日均用量大于零，本日用量至少为日均的 2 倍且多出 200 MB。
 - 单小时上传达到 200 MB 或下载达到 500 MB 时，分别标为大额上传、集中下载。
@@ -152,6 +207,7 @@ src/mac_traffic_ledger/
   database.py     # SQLite 连接与基础表
   aggregation.py  # 升级回填、增量汇总和保留期清理
   queries.py      # 账单查询、服务分类及分页
+  cli.py          # 只读 JSON 命令行入口
   insights.py     # 异常分析与套餐估算
   index.html      # 本地统计页面
   style.css       # 主题与响应式布局
@@ -159,7 +215,8 @@ src/mac_traffic_ledger/
   insights.js     # 异常事件和套餐设置
   manage.py       # macOS 后台服务管理
 scripts/manage.py # 源码运行入口
-tests/            # 计数、升级、统计、服务与 HTTP 回归测试
+skills/traffic-ledger/SKILL.md  # Agent 查询指南
+tests/            # 计数、升级、统计、命令行、服务与 HTTP 回归测试
 ```
 
 ## 开发与测试

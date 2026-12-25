@@ -1,0 +1,447 @@
+"""On-demand, read-only JSON queries for local agents and scripts."""
+
+import argparse
+import datetime as dt
+import json
+import sqlite3
+import sys
+import time
+
+from . import database, ledger, queries
+from .attribution import process_role
+from .insights import MB, budget, find_events
+
+REPORTS = {
+    "summary": "Traffic totals and top processes and services",
+    "processes": "Process ranking, merged across executable paths by default",
+    "services": "Service ranking by destination domain",
+    "hosts": "Destination and exit-node ranking (up to 100 groups)",
+    "trend": "Chronological traffic buckets with recorded transfers",
+    "connections": "Largest connections, paginated",
+    "anomalies": "Traffic spikes and periods to investigate",
+    "daily": "Daily totals including older retained bills",
+}
+DAY_VIEWS = {"daily", "anomalies"}
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def parser():
+    root = Parser(prog="traffic-ledger", description=__doc__, allow_abbrev=False)
+    commands = root.add_subparsers(dest="command", required=True)
+    commands.add_parser("status", help="Available dates and freshness of saved samples")
+    plan = commands.add_parser(
+        "budget", help="Estimate this proxy cycle with explicit or default settings"
+    )
+    plan.add_argument("--quota-mb", type=float, default=300000)
+    plan.add_argument("--reset-day", type=int, default=1)
+    plan.add_argument(
+        "--rates", default="{}", help='JSON of node multipliers, e.g. {"Node":1.5}'
+    )
+    plan.add_argument(
+        "--details", action="store_true", help="Include node names and estimates"
+    )
+    for name, help_text in REPORTS.items():
+        cmd = commands.add_parser(
+            name, help=help_text, description=help_text, allow_abbrev=False
+        )
+        period = cmd.add_mutually_exclusive_group()
+        choices = ["today", "yesterday", "7d", "30d", "month"]
+        if name not in DAY_VIEWS:
+            choices.append("1h")
+        period.add_argument(
+            "--range",
+            choices=choices,
+            help="Local calendar dates (default today, daily/anomalies 7d)",
+        )
+        period.add_argument(
+            "--start", help="Inclusive local date or ISO minute with optional offset"
+        )
+        cmd.add_argument(
+            "--end",
+            help="Exclusive end for --start (default through the current minute)",
+        )
+        cmd.add_argument(
+            "--route",
+            type=str.upper,
+            default="PROXY",
+            choices=["PROXY", "DIRECT", "INTERNAL", "ALL"],
+        )
+        if name != "anomalies":
+            cmd.add_argument(
+                "--process", help="Exact process name across paths (case-insensitive)"
+            )
+            cmd.add_argument(
+                "--search",
+                help="Substring of process or path; detail views also match host or IP",
+            )
+        if name not in DAY_VIEWS:
+            cmd.add_argument(
+                "--path",
+                help="Exact executable path with --process, including its original case",
+            )
+            cmd.add_argument("--host", help="Exact destination domain or displayed IP")
+            cmd.add_argument(
+                "--service",
+                help="Service name or alias such as ChatGPT, Claude, GitHub",
+            )
+        if name == "daily":
+            cmd.add_argument(
+                "--by-process",
+                action="store_true",
+                help="Show process ranking for the period instead of individual dates",
+            )
+        if name != "trend":
+            default_limit = {"summary": 5, "daily": 31}.get(name, 10)
+            cmd.add_argument(
+                "--limit",
+                type=int,
+                default=default_limit,
+                help="Maximum rows per ranking, or page size for connections and anomalies",
+            )
+        if name in {"connections", "processes", "anomalies"}:
+            cmd.add_argument(
+                "--details",
+                action="store_true",
+                help="Include paths and full connection metadata when available",
+            )
+        if name in {"connections", "anomalies"}:
+            cmd.add_argument(
+                "--page", type=int, default=1, help="One-based page number"
+            )
+    return root
+
+
+def iso(timestamp):
+    if timestamp is None:
+        return None
+    return (
+        dt.datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec="minutes")
+    )
+
+
+def boundary(value, whole_day):
+    if whole_day:
+        return int(
+            dt.datetime.combine(dt.date.fromisoformat(value), dt.time()).timestamp()
+        )
+    stamp = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if stamp.second or stamp.microsecond:
+        raise ValueError("Use minute precision for --start and --end")
+    return int(stamp.timestamp())
+
+
+def period(args, now):
+    end = int(now) // 60 * 60 + 60
+    if args.start is not None:
+        whole_day = args.command in DAY_VIEWS
+        start = boundary(args.start, whole_day)
+        if args.end is not None:
+            end = boundary(args.end, whole_day)
+        if start >= end:
+            raise ValueError("--end must be later than --start")
+        return start, end
+    if args.end is not None:
+        raise ValueError("--end requires --start")
+    preset = args.range or ("7d" if args.command in DAY_VIEWS else "today")
+    if preset == "1h":
+        return end - 3600, end
+    start = dt.datetime.fromtimestamp(now).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    if preset == "yesterday":
+        end = int(start.timestamp())
+        start -= dt.timedelta(days=1)
+    elif preset == "month":
+        start = start.replace(day=1)
+    elif preset.endswith("d"):
+        start -= dt.timedelta(days=int(preset[:-1]) - 1)
+    return int(start.timestamp()), end
+
+
+def service_name(value):
+    for label in [*queries.DOMAINS, "其他域名", "IP 或未记录域名"]:
+        if value.casefold() in {
+            part.casefold() for part in [label, *label.split(" / ")]
+        }:
+            return label
+    raise ValueError("Unknown service. See traffic-ledger services for available names")
+
+
+def filters(args):
+    options = {"route": args.route}
+    for key in ("host", "search"):
+        if value := getattr(args, key, None):
+            options[key] = value
+    if getattr(args, "service", None):
+        options["service"] = service_name(args.service)
+    if getattr(args, "process", None):
+        options["process_name"] = args.process
+    if getattr(args, "path", None) is not None:
+        if not args.process:
+            raise ValueError("--path requires --process")
+        options["path"] = args.path
+    return options
+
+
+def volume(row):
+    return {
+        "up_mb": row["up"] / MB,
+        "down_mb": row["down"] / MB,
+        "total_mb": (row["up"] + row["down"]) / MB,
+    }
+
+
+def combine(rows, key):
+    totals = {}
+    for row in rows:
+        group = totals.setdefault(row[key], {key: row[key], "up": 0, "down": 0})
+        group["up"] += row["up"]
+        group["down"] += row["down"]
+        if "connections" in row:
+            group["connections"] = group.get("connections", 0) + row["connections"]
+    return list(totals.values())
+
+
+def top(data, dimension, limit, details=False):
+    rows = data[dimension]
+    if dimension == "processes" and not details:
+        rows = combine(rows, "process")
+        rows.sort(key=lambda r: -(r["up"] + r["down"]))
+        for row in rows:
+            row["role"] = process_role(row["process"])
+    return [
+        {**{k: v for k, v in row.items() if k not in ("up", "down")}, **volume(row)}
+        for row in rows[:limit]
+    ]
+
+
+def overview(data, args):
+    if args.command == "trend":
+        step = data["trend_step"]
+        start, end = data["range"]
+        return {
+            "step_minutes": step // 60,
+            "trend": [
+                {
+                    "start": iso(max(start, r["bucket"])),
+                    "end_exclusive": iso(min(end, r["bucket"] + step)),
+                    **volume(r),
+                }
+                for r in data["trend"]
+            ],
+        }
+
+    total = data["summary"]
+    result = {
+        **volume(total),
+        "connections": total["connections"],
+        "unknown_mb": total["unknown"] / MB,
+        "relay_mb": total["relay"] / MB,
+        "internal_mb": total["internal"] / MB,
+    }
+    if args.command == "summary":
+        result["all_routes_quality"] = {
+            "gaps_over_5s": data["health"]["gaps"],
+            "unattributed_delta_estimate_mb": data["health"]["missed"] / MB,
+        }
+        for dimension in ("processes", "services"):
+            result[dimension] = top(data, dimension, args.limit)
+    else:
+        result[args.command] = top(
+            data, args.command, args.limit, getattr(args, "details", False)
+        )
+    return result
+
+
+def pagination(args, count):
+    return {
+        "page": args.page,
+        "page_size": args.limit,
+        "has_more": args.page * args.limit < count,
+    }
+
+
+def connection_rows(data, args):
+    rows = []
+    for row in data["connections"]:
+        record = {
+            key: row[key]
+            for key in ("process", "role", "service", "host", "route", "inbound")
+        }
+        if args.details:
+            record.update(
+                {
+                    key: row[key]
+                    for key in (
+                        "id",
+                        "path",
+                        "pid",
+                        "source",
+                        "sport",
+                        "ip",
+                        "dport",
+                        "network",
+                        "node",
+                        "chain",
+                        "rule",
+                        "started",
+                        "first_seen",
+                        "last_seen",
+                        "active",
+                        "attribution",
+                    )
+                }
+            )
+        rows.append({**record, **volume(row)})
+    return {
+        "count": data["count"],
+        **pagination(args, data["count"]),
+        "connections": rows,
+    }
+
+
+def events(data, args):
+    rows = []
+    offset = (args.page - 1) * args.limit
+    for event in data[offset : offset + args.limit]:
+        row = {
+            "kind": event["kind"],
+            "reason": event["reason"],
+            "start": iso(event["start"]),
+            "end_exclusive": iso(event["end"]),
+            **volume(event),
+        }
+        if event["process"]:
+            row["process"] = event["process"][0]
+            row["role"] = process_role(row["process"])
+            if args.details:
+                row["path"] = event["process"][1]
+        else:
+            row["host"] = event["host"]
+        rows.append(row)
+    return {"events": rows, "event_count": len(data), **pagination(args, len(data))}
+
+
+def estimate(db, args, now):
+    rates = json.loads(args.rates)
+    if rates is None:
+        raise ValueError("--rates requires a JSON object")
+    plan = budget(db, now, args.quota_mb, args.reset_day, rates)
+    result = {
+        "settings_source": "cli_defaults_and_overrides",
+        "start": iso(plan["start"]),
+        "end_exclusive": iso(plan["end"]),
+        "quota_mb": plan["quota_mb"],
+        "reset_day": plan["reset_day"],
+        "days_left": plan["days_left"],
+        "partial": plan["partial"],
+    }
+    for key in (
+        "actual",
+        "estimated",
+        "remaining",
+        "daily_allowance",
+        "forecast",
+        "uncovered",
+    ):
+        value = plan[key]
+        result[key + "_mb"] = None if value is None else value / MB
+    if args.details:
+        result["nodes"] = [
+            {
+                "node": r["node"],
+                "rate": r["rate"],
+                "total_mb": r["total"] / MB,
+                "estimated_mb": r["estimated"] / MB,
+            }
+            for r in plan["nodes"]
+        ]
+    return result
+
+
+def report(db, args, now):
+    first, last = db.execute("SELECT MIN(bucket),MAX(bucket) FROM health").fetchone()
+    result = {
+        "schema_version": 1,
+        "view": args.command,
+        "latest_sample_minute": iso(last),
+        "stale": last is None or now - last >= 120,
+    }
+    if args.command == "status":
+        days = db.execute("SELECT MIN(day),MAX(day) FROM daily").fetchone()
+        return {
+            **result,
+            "first_sample_minute": iso(first),
+            "first_daily_date": days[0],
+            "last_daily_date": days[1],
+        }
+    if args.command == "budget":
+        return {**result, "route": "PROXY", **estimate(db, args, now)}
+
+    start, end = period(args, now)
+    options = filters(args)
+    result.update(start=iso(start), end_exclusive=iso(end), **options)
+    if args.command == "daily":
+        first_day, last_day = (dt.date.fromtimestamp(t) for t in (start, end - 1))
+        recorded = db.execute(
+            "SELECT COUNT(DISTINCT day) FROM daily WHERE day BETWEEN ? AND ?",
+            (first_day.isoformat(), last_day.isoformat()),
+        ).fetchone()[0]
+        result["days_recorded"] = recorded
+        result["partial"] = recorded < (last_day - first_day).days + 1
+    else:
+        result["detail_start_minute"] = iso(first)
+        result["partial"] = first is None or start < first or end > last + 120
+    if args.command == "anomalies":
+        return {**result, **events(find_events(db, start, end, args.route), args)}
+    view = args.command if args.command in {"daily", "connections"} else "overview"
+    # The dashboard API accepts an inclusive last minute.
+    options.update(start=start, end=end - 1, view=view)
+    if view == "connections":
+        options["page"] = args.page - 1
+    data = queries.read(
+        db, options, ledger.DATA, page_size=getattr(args, "limit", queries.PAGE_SIZE)
+    )
+    if view == "daily" and args.by_process:
+        result["processes"] = top({"processes": data["rows"]}, "processes", args.limit)
+    elif view == "daily":
+        days = combine(data["rows"], "day")
+        result["daily"] = [{"date": r["day"], **volume(r)} for r in days[: args.limit]]
+        result["days_matching"] = len(days)
+    elif view == "connections":
+        result.update(connection_rows(data, args))
+    else:
+        result.update(overview(data, args))
+    return result
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        args = parser().parse_args(argv or ["summary"])
+        maximum = queries.PAGE_SIZE if args.command == "connections" else 100
+        if not 1 <= getattr(args, "limit", 1) <= maximum:
+            raise ValueError(f"--limit must be between 1 and {maximum}")
+        if getattr(args, "page", 1) < 1:
+            raise ValueError("--page starts at 1")
+        with database.connect(ledger.DATA, readonly=True) as db:
+            db.execute("BEGIN")
+            result = report(db, args, time.time())
+    except (ValueError, OverflowError, OSError, sqlite3.Error) as exc:
+        database_error = isinstance(exc, sqlite3.Error)
+        code = "database_error" if database_error else "invalid_arguments"
+        print(
+            json.dumps({"error": code, "message": str(exc)}, ensure_ascii=False),
+            file=sys.stderr,
+        )
+        return 1 if database_error else 2
+    print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

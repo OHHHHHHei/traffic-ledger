@@ -18,6 +18,7 @@ Homepage = "https://github.com/OHHHHHHei/traffic-ledger"
 Issues = "https://github.com/OHHHHHHei/traffic-ledger/issues"
 
 [project.scripts]
+traffic-ledger = "mac_traffic_ledger.cli:main"
 mac-traffic-ledger = "mac_traffic_ledger.ledger:main"
 mac-traffic-ledger-service = "mac_traffic_ledger.manage:main"
 

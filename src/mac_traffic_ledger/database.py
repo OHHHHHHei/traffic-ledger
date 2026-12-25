@@ -32,8 +32,12 @@ CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 
 
 @contextmanager
-def connect(directory):
-    db = sqlite3.connect(directory / "ledger.sqlite3", timeout=15)
+def connect(directory, *, readonly=False):
+    path = directory / "ledger.sqlite3"
+    if readonly:
+        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    else:
+        db = sqlite3.connect(path, timeout=15)
     db.row_factory = sqlite3.Row
     try:
         with db:

@@ -250,14 +250,19 @@ def _domain_events(c, start, end, route):
             }
 
 
-def analyze(c, start, end, route):
-    """Find the largest five events of each kind in the selected local days."""
+def find_events(c, start, end, route):
+    """Rank all matching events before applying display limits."""
     events = list(_process_events(c, start, end, route))
     events.extend(_domain_events(c, start, end, route))
     events.sort(key=lambda row: (row["up"] + row["down"], row["start"]), reverse=True)
+    return events
+
+
+def analyze(c, start, end, route):
+    """Show the largest five events of each kind on the dashboard."""
     result = []
     counts = Counter()
-    for event in events:
+    for event in find_events(c, start, end, route):
         counts[event["kind"]] += 1
         if counts[event["kind"]] <= 5:
             result.append(event)
