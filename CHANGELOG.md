@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+- Check recorded Inner traffic independently of legacy pair detection. Report misclassified connections and proxy bytes in the audit and the 24-hour doctor check.
+- Group suspected transfers by service and domain. Filter and page through the evidence while keeping the original totals visible. Verify common bytes per minute and direction.
+- Add an optional `budget --audit` estimate using the IP leg’s node rate. The dashboard shows daily totals first, then the reference estimate. Original bills and provider readings are unchanged.
+- Add a complete seven-day window ending yesterday in the dashboard and CLI. A partial SQLite index speeds up forwarding checks without additional collection tasks.
+
 ## 0.4.0
 
 - Add the read-only `traffic-ledger` CLI and a companion agent skill. Queries return versioned JSON from saved data, including when the collector is offline.

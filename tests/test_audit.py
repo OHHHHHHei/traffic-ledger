@@ -1,9 +1,13 @@
+import datetime as dt
 import sqlite3
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
-from mac_traffic_ledger import aggregation, database
+from mac_traffic_ledger import aggregation, cli, database, plans
 from mac_traffic_ledger.attribution import INTERNAL, UNKNOWN
-from mac_traffic_ledger.audit import audit, explain
+from mac_traffic_ledger.audit import audit, explain, inner_routes, minute_overlap
 from mac_traffic_ledger.insights import MB
 
 
@@ -78,6 +82,140 @@ class AuditTests(unittest.TestCase):
         self.pair(0, up=32)
         self.pair(60, up=80)
         self.assertEqual(audit(self.db, 0, 120)["pair_count"], 2)
+
+    def test_minute_overlap_rejects_shifted_and_opposite_directions(self):
+        self.add("domain", [(0, MB, 0), (60, 0, MB), (120, MB, MB), (240, 5, 5)])
+        self.add(
+            "ip",
+            [(0, 0, MB), (60, MB, 0), (180, MB, MB), (240, 57, 19)],
+            source="",
+            host="",
+            ip="192.0.2.1",
+        )
+        self.db.execute("PRAGMA query_only=ON")
+        result = audit(self.db, 0, 300)
+        self.assertEqual(result["suspected_bytes"], 4 * MB + 10)
+        self.assertEqual(result["minute_overlap_bytes"], 10)
+        self.assertEqual(result["pairs"][0]["minute_overlap_bytes"], 10)
+        self.assertEqual(audit(self.db, 0, 240)["minute_overlap_bytes"], 0)
+
+    def test_destination_filter_pages_leave_rankings_and_totals_intact(self):
+        self.pair(0, 2 * MB, left={"host": "API.OpenAI.com."})
+        self.pair(60, 3 * MB, left={"host": "api.openai.com"})
+        self.pair(120, 4 * MB, left={"host": "github.com"})
+        with patch(
+            "mac_traffic_ledger.audit.minute_overlap", wraps=minute_overlap
+        ) as verify:
+            page = audit(
+                self.db, 0, 180, limit=1, page=1, host="Api.OpenAI.com", verify=False
+            )
+            self.assertEqual(verify.call_count, 1)
+        self.assertIsNone(page["minute_overlap_bytes"])
+        self.assertEqual(page["pairs"][0]["minute_overlap_bytes"], 2 * MB)
+        self.assertEqual((page["pair_count"], page["suspected_bytes"]), (3, 9 * MB))
+        self.assertEqual((page["matched_count"], page["matched_bytes"]), (2, 5 * MB))
+        self.assertEqual(
+            page["hosts"][0],
+            {"host": "api.openai.com", "pair_count": 2, "suspected_bytes": 5 * MB},
+        )
+        selected = audit(self.db, 0, 180, service="GitHub")
+        self.assertEqual(selected["services"], page["services"])
+        self.assertEqual(selected["minute_overlap_bytes"], 9 * MB)
+        self.assertEqual(selected["matched_count"], 1)
+        self.assertEqual(selected["pairs"][0]["bytes"], 4 * MB)
+        empty = audit(self.db, 0, 180, service="GitHub", host="api.openai.com")
+        self.assertEqual((empty["pairs"], empty["matched_count"]), ([], 0))
+
+    def test_inner_is_a_separate_check_including_small_and_misrouted_connections(self):
+        self.add("ordinary", [(0, MB, 1)], inbound="Tun")
+        self.add(
+            "marked",
+            [(0, 1, 2), (60, 2, 3), (120, 3, 4)],
+            inbound="Inner",
+            route="INTERNAL",
+        )
+        self.add("wrong", [(60, 6, 5), (120, 80, 10)], inbound="Inner")
+        self.add("zero", [(180, 0, 0)], inbound="Inner")
+        self.db.execute("PRAGMA query_only=ON")
+        observed = inner_routes(self.db, 0, 60)
+        self.assertEqual(
+            (observed["status"], observed["connections"], observed["total_bytes"]),
+            ("ok", 1, 3),
+        )
+        result = inner_routes(self.db, 0, 120)
+        self.assertEqual(result["status"], "misclassified")
+        self.assertEqual(
+            (result["internal_connections"], result["internal_bytes"]), (1, 8)
+        )
+        self.assertEqual((result["proxy_connections"], result["proxy_bytes"]), (1, 11))
+        self.assertEqual(result["total_bytes"], 19)
+        self.assertEqual(inner_routes(self.db, 180, 240)["status"], "unobserved")
+
+    def test_review_uses_ip_node_rate_and_does_not_replace_provider_reading(self):
+        moment = dt.datetime(2026, 5, 9, 12)
+        t = int(moment.timestamp())
+        self.pair(t - 60, 3 * MB)
+        self.pair(t, 2 * MB, right={"node": ""})
+        actual = 10 * MB + 132
+        self.db.execute(
+            "INSERT INTO daily VALUES(?, 'app', '', 'PROXY', 0, ?)",
+            (moment.date().isoformat(), actual),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = {
+                "quota_mb": 100,
+                "reset_day": 9,
+                "rates": {"Node A": 0.5, "Node B": 2},
+                "provider_mb": 15,
+            }
+            saved = plans.save(self.db, root, t, settings)
+            self.db.execute("PRAGMA query_only=ON")
+            with patch("mac_traffic_ledger.audit.legacy_pairs") as match:
+                self.assertNotIn("review", plans.current(self.db, root, t))
+                match.assert_not_called()
+            result = plans.current(self.db, root, t, review=True)
+            self.assertEqual(result["reading"], saved["reading"])
+            review = result.pop("review")
+            self.assertEqual(result, saved)
+            self.assertEqual(review["actual"], actual - 5 * MB)
+            self.assertEqual(review["estimated"], saved["estimated"] - 8 * MB)
+            self.assertEqual(review["remaining"], saved["remaining"] + 8 * MB)
+            self.assertEqual(review["end"], t + 60)
+            self.assertTrue(review["coverage"]["partial"])
+            free = plans.current(self.db, root, t, review=True, rates={"Node B": 0})
+            self.assertEqual(free["estimated"] - free["review"]["estimated"], 2 * MB)
+            self.assertEqual(plans.current(self.db, root, t), saved)
+
+    def test_cli_hides_hosts_and_nodes_unless_details_requested(self):
+        self.pair(0, 2 * MB, left={"host": "files.github.com"})
+        self.pair(60, MB)
+        self.pair(120, 3 * MB, left={"host": "github.com"})
+        argv = [
+            "audit",
+            "--start",
+            dt.datetime.fromtimestamp(0).isoformat(),
+            "--end",
+            dt.datetime.fromtimestamp(180).isoformat(),
+            "--service",
+            "GitHub",
+            "--limit",
+            "1",
+            "--page",
+            "2",
+        ]
+        report = cli.report(self.db, cli.parser().parse_args(argv), 240)
+        self.assertEqual((report["matched_count"], report["matched_mb"]), (2, 5))
+        self.assertEqual(report["minute_overlap_mb"], 6)
+        self.assertFalse(report["has_more"])
+        self.assertEqual(report["pairs"][0]["suspected_mb"], 2)
+        self.assertEqual(report["inner"]["status"], "unobserved")
+        self.assertNotIn("hosts", report)
+        for name in ("Node B", "files.github.com", "192.0.2.1"):
+            self.assertNotIn(name, str(report))
+        detail = cli.report(self.db, cli.parser().parse_args([*argv, "--details"]), 240)
+        self.assertEqual(detail["hosts"][0]["host"], "github.com")
+        self.assertEqual(detail["pairs"][0]["right"]["node"], "Node B")
 
     def test_exclusions(self):
         cases = [

@@ -67,6 +67,10 @@ def initialize(db):
     db.execute("BEGIN")
     if not db.execute("SELECT 1 FROM meta WHERE key='hourly_since'").fetchone():
         _backfill_hours(db)
+    # Only index marked forwarding legs. Older ledgers gain inbound above.
+    db.execute(
+        "CREATE INDEX IF NOT EXISTS connections_inner ON connections(id) WHERE inbound='Inner'"
+    )
     if not db.execute("SELECT 1 FROM meta WHERE key='service_daily_ready'").fetchone():
         # The marker commits with the backfill. Never rebuild from a shorter
         # detail window on subsequent starts.

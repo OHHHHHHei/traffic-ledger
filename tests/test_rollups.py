@@ -217,6 +217,7 @@ class RollupTests(unittest.TestCase):
                 DROP TABLE targets;
                 DROP TABLE node_daily;
                 DELETE FROM meta WHERE key='hourly_since';
+                DROP INDEX connections_inner;
                 ALTER TABLE connections DROP COLUMN inbound;
                 INSERT INTO daily VALUES('2025-01-01','Old','/old','PROXY',50,60);
             """)

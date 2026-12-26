@@ -130,6 +130,16 @@ class AgentQueries(unittest.TestCase):
         self.assertFalse(unmatched["partial"])
         self.assertTrue(self.invoke("daily", "--by-process")["partial"])
 
+    def test_full_week_excludes_today_across_daylight_saving(self):
+        self.seed()
+        result = self.invoke("compare", "--range", "7d-full")
+        self.assertEqual(result["start"][:16], "2026-03-05T00:00")
+        self.assertEqual(result["end_exclusive"][:16], "2026-03-12T00:00")
+        self.assertFalse(result["current"]["ongoing"])
+        self.assertEqual(result["current"]["days_expected"], 7)
+        self.assertEqual(result["previous"]["days_expected"], 7)
+        self.assertTrue(self.invoke("compare", "--range", "7d")["current"]["ongoing"])
+
     def test_services_paths_page_sizes_and_connection_details(self):
         self.seed()
         filters = ["--process", "MAGPIE", "--service", "ChatGPT"]

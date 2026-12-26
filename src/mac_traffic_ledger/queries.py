@@ -392,10 +392,23 @@ def _audit_totals(db, start, end):
     return raw, unknown, relay
 
 
-def audit_report(db, start, end, process=None, limit=10, *, with_paths=True, page=0):
+def audit_report(
+    db,
+    start,
+    end,
+    process=None,
+    limit=10,
+    *,
+    with_paths=True,
+    page=0,
+    service=None,
+    host=None,
+    verify=True,
+):
     raw, unknown, relay = _audit_totals(db, start, end)
-    matched = audit.audit(db, start, end, (page + 1) * limit)
-    matched["pairs"] = matched["pairs"][page * limit :]
+    matched = audit.audit(
+        db, start, end, limit, page=page, service=service, host=host, verify=verify
+    )
     if with_paths:
         matched["explanation"] = audit.explain(db, start, end, "PROXY", process, limit)
     return dict(
@@ -404,6 +417,7 @@ def audit_report(db, start, end, process=None, limit=10, *, with_paths=True, pag
         estimated_bytes=raw - matched["suspected_bytes"],
         unknown_bytes=unknown,
         relay_bytes=relay,
+        inner=audit.inner_routes(db, start, end),
         coverage=periods.coverage(db, start, end),
     )
 
@@ -415,7 +429,9 @@ def read(db, opts, directory, *, page_size=PAGE_SIZE):
     if view == "budget":
         fields = {"quota_mb": float, "reset_day": int, "rates": json.loads}
         overrides = {k: convert(opts[k]) for k, convert in fields.items() if k in opts}
-        result = plans.current(db, directory, now, **overrides)
+        result = plans.current(
+            db, directory, now, review=opts.get("review") == "1", **overrides
+        )
         return dict(result, meta=meta)
     start = float(opts.get("start", now - 86400))
     end = float(opts.get("end", now + 60))
@@ -440,6 +456,9 @@ def read(db, opts, directory, *, page_size=PAGE_SIZE):
                 opts.get("process_name"),
                 limit,
                 page=max(0, int(opts.get("page", 0))),
+                service=opts.get("service"),
+                host=opts.get("host"),
+                verify=opts.get("verify") != "0",
                 with_paths=opts.get("paths") != "0",
             ),
             meta=meta,

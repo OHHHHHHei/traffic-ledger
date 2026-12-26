@@ -25,7 +25,12 @@
       <button data-view="budget"><span>套餐</span>预算</button>
     </nav>
     <section id="toolbar" class="toolbar" aria-label="筛选条件">
-      <select id="range" aria-label="时间范围"><option value="today">今天</option><option value="hour">最近一小时</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="month">本月</option><option value="custom">自定义日期</option></select>
+      <select id="range" aria-label="时间范围">
+        <option value="today">今天</option><option value="hour">最近一小时</option>
+        <option value="yesterday">昨天</option><option value="7">最近 7 天</option>
+        <option value="7d-full">过去 7 个完整日</option><option value="30">最近 30 天</option>
+        <option value="month">本月</option><option value="custom">自定义日期</option>
+      </select>
       <input type="date" id="from" class="hidden" aria-label="起始日期"><input type="date" id="to" class="hidden" aria-label="结束日期">
       <select id="route" aria-label="流量范围"><option value="PROXY">仅代理</option><option value="DIRECT">仅直连</option><option value="INTERNAL">内部转发</option><option value="ALL">全部路由</option></select>
       <input id="search" type="search" aria-label="搜索" placeholder="搜索进程、域名或 IP…">
@@ -123,7 +128,7 @@
       <div class="section-heading">
         <div>
           <p id="auditCoverage" class="caption coverage-note"></p>
-          <p class="caption"><span id="auditAttribution"></span> 疑似重复仅供核对，原始账单和套餐预估保持不变。</p>
+          <p class="caption" id="auditAttribution"></p>
         </div>
         <button id="loadPaths">查看中转路径</button>
       </div>
@@ -140,11 +145,26 @@
           </details>
         </div>
       </section>
+      <section class="report-block" aria-labelledby="innerTitle">
+        <h2 id="innerTitle">内部转发核对</h2>
+        <p id="innerCheck" role="status"></p>
+      </section>
+      <section class="report-block hidden" id="pairBreakdown">
+        <div class="section-heading">
+          <div><h2>疑似重复的去向</h2><p class="caption" id="overlapNote"></p></div>
+          <button id="verifyPairs" class="quiet">按分钟核对全部配对</button>
+        </div>
+        <div class="columns">
+          <div id="pairServices" class="table-scroll ranking"></div>
+          <div id="pairHosts" class="table-scroll ranking"></div>
+        </div>
+      </section>
       <section class="report-block">
         <div class="section-heading">
-          <div><h2>疑似重复连接</h2><p class="caption">覆盖所选时段的全部代理进程。展开配对可核对连接 ID、时间和流量。</p></div>
+          <div><h2>疑似重复连接</h2><p class="caption">只匹配缺少入站类型、共同流量至少 1 MB 的旧 TCP 连接。展开查看两端证据。</p></div>
           <span id="pairCount" class="count"></span>
         </div>
+        <div id="pairFilter" class="selection hidden"><span id="pairSelection"></span><button id="clearPairFilter" class="quiet">查看全部配对</button></div>
         <div id="pairs"></div>
         <div id="pairPages" class="pagination hidden">
           <button id="prevPairs">← 上一页</button>
@@ -192,12 +212,24 @@
         <div class="usage-labels"><span id="allowance"></span><span id="forecast"></span></div>
         <p id="coverage" class="caption"></p>
       </div>
+      <section id="cycleReview" class="hidden">
+        <div class="section-heading">
+          <div><h2>旧账核对</h2><p id="reviewNote" class="caption"></p></div>
+          <button id="reviewPairs" class="quiet">查看本期审计</button>
+        </div>
+        <dl id="reviewFigures" class="figures hidden">
+          <div><dt>同分钟重合流量</dt><dd id="cycleOverlap"></dd></div>
+          <div><dt>扣除后预估计费</dt><dd id="adjustedCost"></dd></div>
+          <div><dt id="adjustedLabel">扣除后剩余额度</dt><dd id="adjustedBalance"></dd></div>
+        </dl>
+        <p id="reviewCoverage" class="caption coverage-note"></p>
+      </section>
       <section class="reconciliation">
         <div class="section-heading">
           <div><h2>服务商对账</h2><p id="readingTime" class="caption"></p></div>
           <button id="recordUsage" disabled>录入用量</button>
         </div>
-        <dl id="reading" class="hidden">
+        <dl id="reading" class="figures hidden">
           <div><dt>服务商本期已用</dt><dd id="providerAmount"></dd></div>
           <div><dt>录入时本机预估计费</dt><dd id="localAmount"></dd></div>
           <div><dt>差额（服务商 − 本机）</dt><dd id="readingDifference"></dd></div>

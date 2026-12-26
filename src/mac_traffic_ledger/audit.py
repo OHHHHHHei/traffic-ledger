@@ -93,8 +93,57 @@ def _clip(db, row, start, end):
     return first, last
 
 
-def audit(db, start, end, limit=10):
-    """Match lifetime evidence, then estimate only the common bytes in [start, end)."""
+def inner_routes(db, start, end):
+    """Check the recorded inbound type independently of route and ID conventions."""
+    rows = db.execute(
+        """
+        SELECT t.route, COUNT(DISTINCT c.id), SUM(s.up+s.down)
+        FROM connections c
+        CROSS JOIN connection_totals t ON t.id=c.id
+        CROSS JOIN samples s ON s.id=c.id
+        WHERE c.inbound='Inner' AND t.first_bucket<? AND t.last_bucket>=?
+          AND s.bucket>=? AND s.bucket<? AND s.up+s.down>0
+        GROUP BY t.route
+        """,
+        (end, start, start, end),
+    )
+    routes = {route: (count, amount) for route, count, amount in rows}
+    count = sum(n for n, _ in routes.values())
+    internal, excluded = routes.get("INTERNAL", (0, 0))
+    proxy, included = routes.get("PROXY", (0, 0))
+    status = "unobserved"
+    if count:
+        status = "ok" if count == internal else "misclassified"
+    return {
+        "status": status,
+        "connections": count,
+        "total_bytes": sum(amount for _, amount in routes.values()),
+        "internal_connections": internal,
+        "internal_bytes": excluded,
+        "proxy_connections": proxy,
+        "proxy_bytes": included,
+    }
+
+
+def minute_overlap(db, pair):
+    """Compare only minutes present on both legs, keeping upload and download separate."""
+    if pair["end"] - pair["start"] == 60:
+        return pair["bytes"]
+    # Fetch each ID once, avoiding an extra primary-key lookup for every minute.
+    return db.execute(
+        """
+        SELECT COALESCE(SUM(common),0) FROM (
+            SELECT MIN(up)+MIN(down) AS common
+            FROM samples WHERE id IN (?,?) AND bucket>=? AND bucket<?
+            GROUP BY bucket HAVING COUNT(*)=2
+        )
+        """,
+        (pair["left"]["id"], pair["right"]["id"], pair["start"], pair["end"]),
+    ).fetchone()[0]
+
+
+def legacy_pairs(db, start, end):
+    """Match lifetime evidence, then compare each direction within retained minutes."""
     start = _retained_start(db, start, end)
     pairs = []
     if start < end:
@@ -105,10 +154,12 @@ def audit(db, start, end, limit=10):
             amount = min(left["up"], right["up"]) + min(left["down"], right["down"])
             if amount < MB:
                 continue
+            begin, finish = min(first, other_first), max(last, other_last) + 60
             pairs.append(
                 {
-                    "start": min(first, other_first),
-                    "end": max(last, other_last) + 60,
+                    "start": begin,
+                    "end": finish,
+                    "service": service_for(left["host"]),
                     "process": left["process"],
                     "host": left["host"],
                     "node": left["node"],
@@ -121,11 +172,49 @@ def audit(db, start, end, limit=10):
                     "right": right,
                 }
             )
-    pairs.sort(key=lambda pair: -pair["bytes"])
+    return pairs
+
+
+def _breakdown(pairs, key):
+    groups = {}
+    for pair in pairs:
+        name = pair[key]
+        if key == "host":
+            name = name.lower().rstrip(".")
+        row = groups.setdefault(
+            name, {key: name, "pair_count": 0, "suspected_bytes": 0}
+        )
+        row["pair_count"] += 1
+        row["suspected_bytes"] += pair["bytes"]
+    return sorted(groups.values(), key=lambda row: -row["suspected_bytes"])
+
+
+def audit(db, start, end, limit=10, *, page=0, service=None, host=None, verify=True):
+    """Keep the audit totals and rankings independent of the evidence page."""
+    pairs = legacy_pairs(db, start, end)
+    selected = [
+        p
+        for p in pairs
+        if (not service or p["service"] == service)
+        and (not host or p["host"].lower().rstrip(".") == host.lower().rstrip("."))
+    ]
+    selected.sort(key=lambda pair: -pair["bytes"])
+    visible = selected[page * limit : (page + 1) * limit]
+    # The dashboard can show the first page without reading every historical minute.
+    verify = verify or len(visible) == len(pairs)
+    for pair in pairs if verify else visible:
+        pair["minute_overlap_bytes"] = minute_overlap(db, pair)
     return {
         "suspected_bytes": sum(pair["bytes"] for pair in pairs),
+        "minute_overlap_bytes": sum(pair["minute_overlap_bytes"] for pair in pairs)
+        if verify
+        else None,
         "pair_count": len(pairs),
-        "pairs": pairs[:limit],
+        "services": _breakdown(pairs, "service"),
+        "hosts": _breakdown(pairs, "host")[:10],
+        "matched_count": len(selected),
+        "matched_bytes": sum(pair["bytes"] for pair in selected),
+        "pairs": visible,
     }
 
 

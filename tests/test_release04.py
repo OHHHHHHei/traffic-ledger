@@ -164,6 +164,53 @@ class Release04(unittest.TestCase):
         detail = self.run_cli("explain", "--process", "MAGPIE", "--details")
         self.assertEqual(detail["paths"][0]["node"], "Test")
 
+    def test_budget_and_audit_web_and_cli_use_the_same_cycle_and_evidence(self):
+        self.start_http()
+        self.http("/api/budget", dict(self.plan, provider_mb=90))
+        request = "/api/data?view=budget"
+        with patch("mac_traffic_ledger.audit.legacy_pairs") as pairs:
+            self.assertNotIn("review", self.http(request))
+            pairs.assert_not_called()
+        plan = self.http(request + "&review=1")
+        reviewed = self.run_cli("budget", "--audit")
+        self.assertEqual(
+            reviewed["review"]["estimated_mb"], plan["review"]["estimated"] / 1e6
+        )
+        self.assertEqual(reviewed["review"]["remaining_mb"], reviewed["remaining_mb"])
+        self.assertEqual(reviewed["reading"]["provider_mb"], 90)
+        self.assertEqual(reviewed["review"]["pair_count"], 0)
+        self.assertNotIn("nodes", reviewed)
+        audit = self.run_cli(
+            "audit",
+            "--start",
+            reviewed["review"]["start"],
+            "--end",
+            reviewed["review"]["end_exclusive"],
+        )
+        self.assertEqual(audit["raw_mb"], reviewed["actual_mb"])
+        self.assertEqual(audit["coverage"], reviewed["review"]["coverage"])
+
+    def test_doctor_flags_a_misrouted_inner_even_without_legacy_matches(self):
+        self.start_http()
+        with ledger.connect() as db:
+            db.execute("UPDATE connections SET inbound='Inner' WHERE id='two'")
+        web = self.http(
+            f"/api/data?view=audit&start={self.now - 900}&end={self.now}&paths=0&verify=0"
+        )
+        self.assertEqual(web["pair_count"], 0)
+        self.assertEqual(web["inner"]["proxy_bytes"], 8000000)
+        with patch(
+            "mac_traffic_ledger.diagnostics.probe",
+            side_effect=[
+                {"state": "recording", "last_success": self.now},
+                {"version": "test"},
+            ],
+        ):
+            result = self.run_cli("doctor")
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["inner_24h"]["status"], "misclassified")
+        self.assertEqual(result["inner_24h"]["proxy_mb"], 8)
+
     def test_doctor_checks_both_local_endpoints_only_when_requested(self):
         self.start_http()
         self.assertIn("version", self.http("/api/status"))

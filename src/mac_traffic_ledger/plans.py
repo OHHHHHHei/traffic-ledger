@@ -2,7 +2,9 @@
 
 import json
 import math
+from collections import Counter
 
+from . import audit, periods
 from .insights import MB, budget
 
 DEFAULTS = {"quota_mb": 300000, "reset_day": 1, "rates": {}}
@@ -25,15 +27,46 @@ def _calculate(db, now, settings, readings, source):
     return dict(result, settings=settings, settings_source=source, reading=reading)
 
 
-def current(db, directory, now, **overrides):
+def _review(db, plan, now):
+    """What if only the domain leg counted for traffic seen in the same minute?"""
+    start = plan["start"]
+    end = min(plan["end"], int(now) // 60 * 60 + 60)
+    pairs = audit.legacy_pairs(db, start, end)
+    by_node = Counter()
+    for pair in pairs:
+        by_node[pair["right"]["node"]] += audit.minute_overlap(db, pair)
+    overlap = sum(by_node.values())
+    # Apply the same per-node rounding and 1× fallback as the original plan.
+    estimated = plan["uncovered"]
+    for node in plan["nodes"]:
+        total = node["total"] - by_node.pop(node["node"], 0)
+        estimated += round(total * node["rate"])
+    estimated -= sum(by_node.values())
+    return {
+        "start": start,
+        "end": end,
+        "pair_count": len(pairs),
+        "suspected_bytes": sum(p["bytes"] for p in pairs),
+        "minute_overlap_bytes": overlap,
+        "actual": plan["actual"] - overlap,
+        "estimated": estimated,
+        "remaining": round(plan["quota_mb"] * MB) - estimated,
+        "coverage": periods.coverage(db, start, end, now),
+    }
+
+
+def current(db, directory, now, *, review=False, **overrides):
     settings, readings, source = _load(directory)
-    return _calculate(
+    plan = _calculate(
         db,
         now,
         {**settings, **overrides},
         readings,
         "overrides" if overrides else source,
     )
+    if review:
+        plan["review"] = _review(db, plan, now)
+    return plan
 
 
 def save(db, directory, now, request):

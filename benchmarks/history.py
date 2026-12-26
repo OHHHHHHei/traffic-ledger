@@ -62,8 +62,17 @@ def run():
         seed(start)
         cpu_ms = (time.process_time() - cpu) * 1000
         timings = {}
-        for view in ("overview", "connections", "compare", "audit", "explain"):
+        for view in (
+            "overview",
+            "connections",
+            "compare",
+            "audit",
+            "explain",
+            "budget",
+        ):
             q = {"start": [start], "end": [end - 1], "view": [view], "paths": ["0"]}
+            if view == "budget":
+                q["review"] = ["1"]
             durations = []
             for _ in range(3):
                 then = time.perf_counter()
@@ -75,6 +84,9 @@ def run():
             if view == "audit":
                 assert reply["raw_bytes"] == WIDTH * HOURS * 2_001_000
                 assert reply["suspected_bytes"] == 0
+                assert reply["inner"]["status"] == "unobserved"
+            if view == "budget":
+                assert reply["review"]["estimated"] == reply["estimated"]
             if view == "explain":
                 assert reply["connections"] == WIDTH * HOURS // 3
 

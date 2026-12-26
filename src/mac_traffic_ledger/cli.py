@@ -46,6 +46,11 @@ def parser():
     )
     plan.add_argument("--quota-mb", type=float)
     plan.add_argument("--reset-day", type=int)
+    plan.add_argument(
+        "--audit",
+        action="store_true",
+        help="Also estimate the effect of same-minute overlaps on this cycle, without saving changes",
+    )
     plan.add_argument("--rates", help='JSON of node multipliers, e.g. {"Node":1.5}')
     plan.add_argument(
         "--details", action="store_true", help="Include node names and estimates"
@@ -55,13 +60,13 @@ def parser():
             name, help=help_text, description=help_text, allow_abbrev=False
         )
         period = cmd.add_mutually_exclusive_group()
-        choices = ["today", "yesterday", "7d", "30d", "month"]
+        choices = ["today", "yesterday", "7d", "7d-full", "30d", "month"]
         if name not in DAY_VIEWS:
             choices.append("1h")
         period.add_argument(
             "--range",
             choices=choices,
-            help="Local calendar dates (default "
+            help="Local calendar dates, 7d-full excludes today (default "
             + ("7d" if name in WEEK_DEFAULT else "today")
             + ")",
         )
@@ -94,6 +99,7 @@ def parser():
                 "--path",
                 help="Exact executable path with --process, including its original case",
             )
+        if name not in DAY_VIEWS | {"explain"}:
             cmd.add_argument("--host", help="Exact destination domain or displayed IP")
             cmd.add_argument(
                 "--service",
@@ -169,9 +175,9 @@ def period(args, now):
     start = dt.datetime.fromtimestamp(now).replace(
         hour=0, minute=0, second=0, microsecond=0
     )
-    if preset == "yesterday":
+    if preset in ("yesterday", "7d-full"):
         end = int(start.timestamp())
-        start -= dt.timedelta(days=1)
+        start -= dt.timedelta(days=1 if preset == "yesterday" else 7)
     elif preset == "month":
         start = start.replace(day=1)
     elif preset.endswith("d"):
@@ -353,7 +359,7 @@ def estimate(db, args, now):
         overrides["rates"] = json.loads(args.rates)
         if overrides["rates"] is None:
             raise ValueError("--rates requires a JSON object")
-    plan = plans.current(db, ledger.DATA, now, **overrides)
+    plan = plans.current(db, ledger.DATA, now, review=args.audit, **overrides)
     result = {
         "settings_source": plan["settings_source"],
         "start": iso(plan["start"]),
@@ -373,6 +379,20 @@ def estimate(db, args, now):
     ):
         value = plan[key]
         result[key + "_mb"] = None if value is None else value / MB
+    if args.audit:
+        review = plan["review"]
+        result["review"] = {
+            "start": iso(review["start"]),
+            "end_exclusive": iso(review["end"]),
+            "pair_count": review["pair_count"],
+            "suspected_mb": review["suspected_bytes"] / MB,
+            "minute_overlap_mb": review["minute_overlap_bytes"] / MB,
+            "actual_mb": review["actual"] / MB,
+            "estimated_mb": review["estimated"] / MB,
+            "remaining_mb": review["remaining"] / MB,
+            "coverage": review["coverage"],
+            "partial": plan["partial"] or review["coverage"]["partial"],
+        }
     if reading := plan["reading"]:
         result["reading"] = {
             "as_of": iso(reading["as_of"]),
@@ -423,6 +443,14 @@ def comparison(data):
     return result
 
 
+def audit_units(row):
+    """Keep count and label fields, convert only byte totals."""
+    return {
+        key.replace("_bytes", "_mb"): value / MB if key.endswith("_bytes") else value
+        for key, value in row.items()
+    }
+
+
 def audit_rows(data, details):
     pairs = []
     for pair in data["pairs"]:
@@ -430,7 +458,9 @@ def audit_rows(data, details):
             "start": iso(pair["start"]),
             "end_exclusive": iso(pair["end"]),
             "process": pair["process"],
+            "service": pair["service"],
             "suspected_mb": pair["bytes"] / MB,
+            "minute_overlap_mb": pair["minute_overlap_bytes"] / MB,
             "reason": pair["reason"],
         }
         if details:
@@ -444,9 +474,21 @@ def audit_rows(data, details):
     return {
         **{
             key + "_mb": data[key + "_bytes"] / MB
-            for key in ("raw", "estimated", "suspected", "unknown", "relay")
+            for key in (
+                "raw",
+                "estimated",
+                "suspected",
+                "unknown",
+                "relay",
+                "minute_overlap",
+                "matched",
+            )
         },
         "pair_count": data["pair_count"],
+        "matched_count": data["matched_count"],
+        "inner": audit_units(data["inner"]),
+        "services": [audit_units(r) for r in data["services"]],
+        **({"hosts": [audit_units(r) for r in data["hosts"]]} if details else {}),
         "pairs": pairs,
         "coverage": data["coverage"],
         "partial": data["coverage"]["partial"],
@@ -475,6 +517,12 @@ def report(db, args, now):
                 database="readable",
                 coverage_24h=periods.coverage(db, end - 86400, end, now),
             )
+            if "inbound" in {
+                r[1] for r in db.execute("PRAGMA table_info(connections)")
+            }:
+                result["inner_24h"] = audit_units(
+                    audit.inner_routes(db, end - 86400, end)
+                )
         return result
     if args.command == "budget":
         return {**result, "route": "PROXY", **estimate(db, args, now)}
@@ -489,12 +537,19 @@ def report(db, args, now):
         }
     if args.command == "audit":
         data = queries.audit_report(
-            db, start, end, limit=args.limit, with_paths=False, page=args.page - 1
+            db,
+            start,
+            end,
+            limit=args.limit,
+            with_paths=False,
+            page=args.page - 1,
+            service=options.get("service"),
+            host=args.host,
         )
         return {
             **result,
             **audit_rows(data, args.details),
-            **pagination(args, data["pair_count"]),
+            **pagination(args, data["matched_count"]),
         }
     if args.command == "daily":
         if args.by_service:
@@ -579,6 +634,7 @@ def run(args):
             not result["stale"]
             and collector.get("state") == "recording"
             and result["mihomo"]["reachable"]
+            and result.get("inner_24h", {}).get("status") != "misclassified"
         )
     return result
 

@@ -9,6 +9,8 @@ let filters = {};
 let focusRange = null;
 let dailyService = false;
 const pairPageSize = 10;
+let pairFilter = null;
+let verifyPairs = false;
 let paginationRange = null;
 let page = 0;
 let generation = 0;
@@ -72,6 +74,10 @@ function selectedRange() {
     end = new Date($('to').value + 'T23:59:59');
   } else if (range === 'hour') {
     start = new Date((Math.floor(+end / 60000) - 59) * 60000);
+  } else if (range === 'yesterday' || range === '7d-full') {
+    start.setHours(0, 0, 0, 0);
+    end = new Date(+start - 1);
+    start.setDate(start.getDate() - (range === 'yesterday' ? 1 : 7));
   } else {
     // Count local calendar dates, including today, even across a DST boundary.
     if (range === 'month') start.setDate(1);
@@ -96,8 +102,10 @@ function params(reuseRanking = false) {
   const query = new URLSearchParams({start, end, route, view});
   if (view === 'audit') {
     query.set('paths', '0');
+    query.set('verify', verifyPairs ? '1' : '0');
     query.set('page', page);
     query.set('limit', pairPageSize);
+    if (pairFilter) query.set(pairFilter.key, pairFilter.value);
   }
   if (view === 'daily' && dailyService) query.set('by', 'service');
   if (searchable()) query.set('search', $('search').value);
@@ -126,7 +134,7 @@ function displayPeriod(query) {
   const label = focusRange ? focusRange.label + ' ' : '';
   const retained = start < Date.now() / 1000 - 30 * 86400;
   $('period').textContent = label + minuteSpan(start, end, stamp)
-    + (view === 'audit' ? ' · 仅代理' : '')
+    + (view === 'audit' ? ' · 代理账单与内部转发' : '')
     + (retained ? ' · 仅含最近 30 天的明细，较早的汇总请查看每日账单' : '');
 }
 
@@ -432,13 +440,25 @@ async function refresh(showLoading = true, reuseRanking = false) {
     $('error').classList.add('hidden');
     updateState(data);
     renderResult(data);
+    if (view === 'budget') {
+      // Show the inexpensive daily totals first. The second snapshot includes
+      // both the plan and its reference values, calculated together.
+      loading.classList.add('hidden');
+      query.set('review', '1');
+      const reviewed = await readData(query, request.signal);
+      if (ticket !== generation) return;
+      renderBudget(reviewed);
+    }
     if (key) {
       recentResults.delete(key);
       recentResults.set(key, {data, at:data.ranked_at ? data.ranked_at * 1000 : Date.now()});
       if (recentResults.size > 8) recentResults.delete(recentResults.keys().next().value);
     }
   } catch (e) {
-    if (e.name !== 'AbortError' && ticket === generation) showError(e.message);
+    if (e.name !== 'AbortError' && ticket === generation) {
+      $('cycleReview').classList.add('hidden');
+      showError(e.message);
+    }
   } finally {
     if (ticket === generation) {
       request = null;
@@ -453,6 +473,8 @@ async function refresh(showLoading = true, reuseRanking = false) {
 function resetFilters() {
   clearTimeout(debounce);
   page = 0;
+  pairFilter = null;
+  verifyPairs = false;
   paginationRange = null;
   resetPaths();
   updateSelection();
@@ -470,6 +492,10 @@ $('clear').onclick = () => {
   resetFilters();
 };
 $('refresh').onclick = resetFilters;
+$('verifyPairs').onclick = () => {
+  verifyPairs = true;
+  refresh();
+};
 $('loadPaths').onclick = $('allRelays').onclick = () => loadPaths();
 for (const id of ['dailyProcess', 'dailyService']) {
   $(id).onclick = () => {

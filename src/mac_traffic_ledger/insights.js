@@ -92,7 +92,8 @@ function pairEvidence(pair, index) {
   return '<details class="pair"><summary><span class="pair-heading"><span>' + esc(pair.host)
     + '<span class="event-time">' + esc(period) + '</span></span>'
     + '<span class="num">' + bytes(pair.bytes) + '</span></span></summary>'
-    + '<p>' + esc(pair.reason) + '</p><div class="table-scroll">'
+    + '<p>' + esc(pair.reason) + ' 按分钟核对，上下行分别取两端较小值，合计重合 '
+    + bytes(pair.minute_overlap_bytes) + '。</p><div class="table-scroll">'
     + table(['关联证据', '域名连接', 'IP 连接'], evidence) + '</div>'
     + '<button class="target-link" data-pair="' + index + '">查看此时段代理连接</button></details>';
 }
@@ -146,19 +147,63 @@ function renderPaths({paths, services, connections, up, down}, relayName) {
     '<tr><td>' + esc(r.service) + '</td><td class="num">' + esc(r.connections) + '</td>' + trafficCells(r) + '</tr>'));
 }
 
+function showPairs(filter) {
+  pairFilter = filter;
+  page = 0;
+  refresh();
+}
+
+function pairRanking(id, key, label, data, total) {
+  $(id).innerHTML = table([label, '配对数', '疑似重复', '占比'], data.map((row, i) =>
+    cells(['<button class="target-link" data-row="' + i + '">' + esc(row[key]) + '</button>',
+      row.pair_count, bytes(row.suspected_bytes), (row.suspected_bytes / total * 100).toFixed(1) + '%'])));
+  $(id).querySelectorAll('[data-row]').forEach(button => button.onclick = () =>
+    showPairs({key, value:data[Number(button.dataset.row)][key]}));
+}
+
+function renderInner(inner) {
+  const check = $('innerCheck');
+  check.classList.toggle('over', inner.status === 'misclassified');
+  if (!inner.connections) {
+    check.textContent = '所选时段没有带 Inner 标记且有流量的记录，无法核对转发归类。';
+    return;
+  }
+  check.textContent = inner.connections + ' 条 Inner 连接，共 ' + bytes(inner.total_bytes) + '。'
+    + (inner.status === 'ok' ? '全部归为内部转发，计入代理账单 0.00 MB。' :
+      (inner.connections - inner.internal_connections) + ' 条归类异常，其中 '
+      + inner.proxy_connections + ' 条计入代理账单，共 ' + bytes(inner.proxy_bytes) + '。');
+}
+
 function renderAudit(d) {
   $('auditRaw').textContent = bytes(d.raw_bytes);
   $('auditSuspected').textContent = bytes(d.suspected_bytes);
   $('auditEstimate').textContent = bytes(d.estimated_bytes);
-  $('auditAttribution').textContent = '中转进程 ' + bytes(d.relay_bytes) + ' · 未知进程 ' + bytes(d.unknown_bytes) + '。';
+  $('auditAttribution').textContent = '中转进程 ' + bytes(d.relay_bytes) + ' · 未知进程 ' + bytes(d.unknown_bytes)
+    + '。疑似重复仅供核对，原始账单和套餐预估保持不变。';
   renderCoverage('auditCoverage', d.coverage);
+  renderInner(d.inner);
+  $('pairBreakdown').classList.toggle('hidden', !d.pair_count);
+  if (d.pair_count) {
+    const verified = d.minute_overlap_bytes !== null;
+    $('verifyPairs').classList.toggle('hidden', verified);
+    $('overlapNote').textContent = '共 ' + d.pair_count + ' 对'
+      + (verified ? '，同一分钟、同一方向重合 ' + bytes(d.minute_overlap_bytes) : '')
+      + '。两张表按同一批配对统计，点击名称筛选下方连接。';
+    pairRanking('pairServices', 'service', '目标服务', d.services, d.suspected_bytes);
+    pairRanking('pairHosts', 'host', '目标域名 · 前 10', d.hosts, d.suspected_bytes);
+  }
+  $('pairFilter').classList.toggle('hidden', !pairFilter);
+  if (pairFilter) $('pairSelection').textContent = pairFilter.value + ' · 疑似重复 ' + bytes(d.matched_bytes);
+  $('clearPairFilter').onclick = () => showPairs(null);
+  const count = d.matched_count;
   const offset = page * pairPageSize;
-  $('pairCount').textContent = '共 ' + d.pair_count + ' 对'
-    + (d.pair_count > pairPageSize ? ' · 显示第 ' + (offset + 1) + '–' + (offset + d.pairs.length) + ' 对' : '');
-  $('pairPages').classList.toggle('hidden', d.pair_count <= pairPageSize);
-  $('pairPageLabel').textContent = '第 ' + (page + 1) + ' / ' + Math.ceil(d.pair_count / pairPageSize) + ' 页';
+  const span = d.pairs.length === 1 ? (offset + 1) : (offset + 1) + '–' + (offset + d.pairs.length);
+  $('pairCount').textContent = '共 ' + count + ' 对'
+    + (count > pairPageSize ? ' · 显示第 ' + span + ' 对' : '');
+  $('pairPages').classList.toggle('hidden', count <= pairPageSize);
+  $('pairPageLabel').textContent = '第 ' + (page + 1) + ' / ' + Math.ceil(count / pairPageSize) + ' 页';
   $('prevPairs').disabled = page === 0;
-  $('nextPairs').disabled = offset + pairPageSize >= d.pair_count;
+  $('nextPairs').disabled = offset + pairPageSize >= count;
   $('pairs').innerHTML = d.pairs.map(pairEvidence).join('') || '<p class="empty">未发现符合条件的疑似重复连接。</p>';
   $('pairs').querySelectorAll('[data-pair]').forEach(button => button.onclick = () => {
     $('route').value = 'PROXY';
@@ -209,6 +254,7 @@ async function saveBudget(event) {
     if (!response.ok) throw Error(data.error);
     renderBudget(data);
     $('budgetDialog').close();
+    refresh(false);
   } catch (error) {
     $('budgetError').textContent = '保存失败，请检查设置后重试。' + error.message;
     $('budgetError').classList.remove('hidden');
@@ -234,7 +280,29 @@ function setupBudget() {
   $('budgetForm').onsubmit = saveBudget;
 }
 
+function renderReview(review) {
+  $('cycleReview').classList.remove('hidden');
+  $('reviewPairs').disabled = !review;
+  $('reviewFigures').classList.toggle('hidden', !review?.pair_count);
+  $('reviewCoverage').classList.toggle('hidden', !review?.coverage.partial);
+  if (!review) {
+    $('reviewNote').textContent = '正在按分钟核对本期旧连接…';
+    return;
+  }
+  $('reviewPairs').onclick = () => drillDown('audit', review, '本期套餐', {});
+  renderCoverage('reviewCoverage', review.coverage);
+  $('reviewNote').textContent = review.pair_count
+    ? '本期明细中有 ' + review.pair_count + ' 对疑似重复连接。以下假设保留域名端，按 IP 端节点倍率扣除同分钟、同方向的重合部分。仅供参考。'
+    : '本期保留的明细中未匹配到疑似重复的旧连接。';
+  $('cycleOverlap').textContent = bytes(review.minute_overlap_bytes);
+  $('adjustedCost').textContent = bytes(review.estimated);
+  $('adjustedLabel').textContent = review.remaining < 0 ? '扣除后超出额度' : '扣除后剩余额度';
+  $('adjustedBalance').textContent = bytes(Math.abs(review.remaining));
+  $('adjustedBalance').classList.toggle('over', review.remaining < 0);
+}
+
 function renderBudget(data) {
+  renderReview(data.review);
   plan = data.settings;
   activeNodes = data.nodes.map(row => row.node);
   $('editBudget').disabled = $('recordUsage').disabled = false;
